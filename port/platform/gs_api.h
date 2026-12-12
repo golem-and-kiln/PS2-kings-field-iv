@@ -5,13 +5,22 @@
 #define PORT_PLATFORM_GS_API_H
 
 #include "pcr.h"
+#include "scn.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+static inline void gsr_find_vulkan_layers(void) {
+    pcr_find_vulkan_layers();
+}
 static inline int gsr_open(void *shared_context) {
     return pcr_open(shared_context);
+}
+/* The scene renderer (port/gs/scene/scn.h, --renderer scene) in the PC renderer's place, under its shell: every other
+   call as the PC renderer's */
+static inline int gsr_open_scene(void *shared_context) {
+    return scn_open(shared_context);
 }
 static inline void gsr_hang_reports_in(const char *folder) {
     pcr_hang_reports_in(folder);
@@ -19,20 +28,29 @@ static inline void gsr_hang_reports_in(const char *folder) {
 static inline void gsr_gif(int path, const void *data, size_t bytes) {
     pcr_gif(path, data, bytes);
 }
-static inline void gsr_replay_gif(int path, const void *data, size_t bytes) {
-    pcr_gif_replay(path, data, bytes);
+static inline void gsr_gif_named(int path, const void *data, size_t bytes, size_t game_bytes) {
+    pcr_gif_named(path, data, bytes, game_bytes);
+}
+static inline void gsr_gif_vblank(int path, const void *data, size_t bytes) {
+    pcr_gif_vblank(path, data, bytes);
+}
+static inline void gsr_settle(void) {
+    pcr_settle();
 }
 static inline void gsr_pipeline_cache(const char *path) {
     pcr_pipeline_cache(path);
 }
-static inline void gsr_precompile(void) {
-    pcr_precompile();
+static inline void gsr_precompile(int scaling, int sharpen) {
+    pcr_precompile(scaling, sharpen);
 }
 static inline int gsr_pipelines_running(void) {
     return pcr_pipelines_running();
 }
 static inline int gsr_pipelines_building(int *done, int *total) {
     return pcr_pipelines_building(done, total);
+}
+static inline void gsr_field_screen_begins(void) {
+    pcr_field_screen_begins();
 }
 static inline void gsr_read_fifo(void *dst, uint32_t qwords) {
     pcr_read_fifo(dst, qwords);
@@ -58,6 +76,24 @@ static inline int gsr_backlog(void) {
 static inline int gsr_behind(void) {
     return pcr_backlog() > 2;
 }
+/* The renderer decides which pictures between it makes, from their cost (pcr_budgets_pictures): no cut, none left out
+   as behind */
+static inline int gsr_budgets_pictures(void) {
+    return pcr_budgets_pictures();
+}
+static inline void gsr_present_sharpens(int on) {
+    pcr_present_sharpens(on);
+}
+static inline const uint32_t *gsr_present_sharpen_spirv(size_t *vert_bytes, const uint32_t **frag, size_t *frag_bytes) {
+    return pcr_present_sharpen_spirv(vert_bytes, frag, frag_bytes);
+}
+static inline int gsr_pictures_later(void) {
+    return pcr_pictures_later();
+}
+static inline int gsr_picture_later(const uint64_t *privileged, int field, int want_pixels, uint64_t tag,
+                                    const char *name) {
+    return pcr_picture_later(privileged, field, want_pixels, tag, name);
+}
 static inline void gsr_set_presenter(void (*pixels)(const PortGsFrame *frame, uint64_t tag),
                                      void (*image)(uint64_t tag)) {
     pcr_set_presenter(pixels, image);
@@ -74,14 +110,30 @@ static inline void gsr_set_lod(int mode) {
 static inline int gsr_set_aniso(int taps) {
     return pcr_set_aniso(taps);
 }
-static inline int gsr_set_msaa(int samples) {
-    return pcr_set_msaa(samples);
+static inline void gsr_set_antialias(int method) {
+    pcr_set_antialias(method);
 }
-static inline void gsr_set_cutout_aa(int mode) {
-    pcr_set_cutout_aa(mode);
+static inline void gsr_antialias_cut(void) {
+    pcr_antialias_cut();
 }
 static inline void gsr_set_2d(int mode) {
     pcr_set_2d(mode);
+}
+static inline void gsr_set_font(int font) {
+    pcr_set_font(font);
+}
+static inline void gsr_set_glyphs(const GsnGlyphs *glyphs) {
+    pcr_set_glyphs(glyphs);
+}
+static inline void gsr_set_disc(const char *disc) {
+    pcr_set_disc(disc);
+}
+static inline float gsr_key_width_u(const char *key_name) {
+    return pcr_key_width_u(key_name);
+}
+static inline int gsr_hint_parts(const GsnHintSprite *sprite, const float widths_u[4], const char *disc,
+                                 GsnHintPart *parts) {
+    return pcr_hint_parts(sprite, widths_u, disc, parts);
 }
 static inline void gsr_set_layer_z(int mode) {
     pcr_set_layer_z(mode);
@@ -113,8 +165,8 @@ static inline size_t gsr_table_state_size(void) {
 static inline void gsr_table_state(PortStateIo *io, size_t size) {
     pcr_table_state(io, size);
 }
-static inline void gsr_enable_present(void) {
-    pcr_enable_present();
+static inline void gsr_enable_present(PcrMakeSurface make_surface) {
+    pcr_enable_present(make_surface);
 }
 static inline int gsr_present_device(GsnPresentDevice *out) {
     return pcr_present_device(out);

@@ -2,8 +2,8 @@
 """A tour of the game's maps: every map visited and pictured, without playing there.
 
     tools/map_tour.py --out DIR [--disc ISO] [--exe PATH] [--maps 0,99,...] [--positions N]
-                      [--headings N] [--jobs N] [--base FILE] [--no-capture] [--renderer gs|pc]
-                      [--extra "ARGS"] [--turn] [--keep-lists DIR]
+                      [--headings N] [--jobs N] [--base FILE] [--no-capture] [--renderer gs|pc|scene]
+                      [--extra "ARGS"] [--turn] [--keep-lists DIR] [--ties]
 
 A quick save is the game's own save image with the map and the player's place in it, loaded through the
 game's card-load path (docs/port/README.md, "Quick saves"). This makes one for any map and any place:
@@ -304,7 +304,7 @@ def make_base(exe, disc, folder, given):
     [todo]s). Returns it and the run's output."""
     path = given or os.path.join(folder, "base.kf4quick")
     cmd = [exe, "--disc", disc, "--no-audio", "--fast", "--headless", "--frames", "1950", "--clock", CLOCK,
-           "--memcard", "none", "--input", NEWGAME_PAD, "--log", os.path.join(folder, "base_log.txt")]
+           "--saves", "none", "--input", NEWGAME_PAD, "--log", os.path.join(folder, "base_log.txt")]
     if not given:
         cmd += ["--quick-save-at", "1900:" + path]
     env = dict(os.environ, KF4_DATA_DIR=os.path.join(folder, "base_data"))
@@ -440,17 +440,22 @@ def run_map(args, base, number, name, places, folder):
     loads = ",".join(("%d:%s" % (v["load_at"], v["save"])) if v["load_at"] else v["save"] for v in views)
     pad = os.path.join(folder, "title.pad")
     with open(pad, "w") as f:
-        f.write("100 CROSS 4     # the memory card notice; the first view loads on the title screen\n")
+        f.write("100 CROSS 4     # the notice that there is nowhere to save; the first view loads on the title screen\n")
         if args.turn:
             f.write("%d RIGHT %d     # (--turn) turning all along\n" % (FIRST_LOAD, last))
     log = os.path.join(folder, "log.txt")
     cmd = [args.exe, "--disc", args.disc, "--no-audio", "--fast", "--headless", "--frames", str(last), "--clock", CLOCK,
-           "--memcard", "none", "--input", pad, "--quick-load", loads, "--stats", "--log", log,
+           "--saves", "none", "--input", pad, "--quick-load", loads, "--stats", "--log", log,
            "--dump-frames", ",".join(str(v["picture_at"]) for v in views), "--dump-dir", pictures,
            "--renderer", args.renderer] + (args.extra.split() if args.extra else [])
     if not args.no_capture:
         cmd += ["--gs-capture-at", str(views[0]["picture_at"])]
     env = dict(os.environ, KF4_DATA_DIR=data_dir)
+    if args.ties:
+        # (the PC renderer's developers' counters at each view's picture: docs/plans/depth-by-layers.md)
+        env["KF4_PC_TIES"] = os.path.join(folder, "ties.txt")
+        env["KF4_PC_TIES_AT"] = ",".join(str(v["picture_at"]) for v in views)
+        env["KF4_PC_OVERDRAW"] = os.path.join(folder, "overdraw.txt")
     started = time.time()
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                             env=env)
@@ -636,9 +641,13 @@ def main():
     parser.add_argument("--jobs", type=int, default=3, help="maps run at once (default 3)")
     parser.add_argument("--base", help="the quick save to start from (default: made from tests/newgame.pad)")
     parser.add_argument("--no-capture", action="store_true", help="no GS capture, so no census")
-    parser.add_argument("--renderer", default="pc", choices=("gs", "pc"),
-                        help="who draws the pictures (default pc, the PC renderer; gs: paraLLEl-GS)")
-    parser.add_argument("--extra", help="more arguments for each run, e.g. \"--native-scale 3 --native-msaa 2\"")
+    parser.add_argument("--renderer", default="pc", choices=("gs", "pc", "scene"),
+                        help="who draws the pictures (default pc, the PC renderer; gs: paraLLEl-GS; scene: the scene "
+                             "renderer, docs/plans/scene-renderer-design.md)")
+    parser.add_argument("--extra", help="more arguments for each run, e.g. \"--native-scale 3 --antialias fxaa\"")
+    parser.add_argument("--ties", action="store_true",
+                        help="(pc) the depth rule's ties and each native batch's fragments counted at each view's picture: "
+                        "NNN/ties.txt and NNN/overdraw.txt (KF4_PC_TIES, KF4_PC_OVERDRAW; tools/depth_ties.py reads them)")
     parser.add_argument("--keep-lists", help="a folder for each map's pc_pipeline_list.bin (NNN.bin), the pipelines "
                         "the PC renderer drew with (tools/pipeline_seed.py)")
     parser.add_argument("--turn", action="store_true", help="turn right all along (the views are then not the same "

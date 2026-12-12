@@ -1,4 +1,4 @@
-// The PC renderer's GIF front end (port/gs/pc/pcr_gif.h): hand-built packets with the events worked out by hand,
+// The PC renderer's GIF front end (port/gs/shared/pcr_gif.h): hand-built packets with the events worked out by hand,
 // the same packets split at every qword, and random packet streams on three paths, fed in random pieces and
 // interleaved, against a reference walk written here from the packets' structure (gsn.cpp's front end cannot be
 // linked alone). Then random bytes, for no crash and no read past the data (run it under ASan and UBSan).
@@ -906,6 +906,8 @@ private:
             const uint64_t mask = uint64_t(0x3F) << 20 | ~uint64_t(0) << 37;
             tex0(a - 0x16, (reg[a - 0x10] & ~mask) | (v & mask));
         } else if (a == 0x3F || a == 0x0F) {
+        } else if (a == 0x7A) {
+            // (a known block named, known_uploads.h: no blocks given to the front end here, so nothing; a forget too)
         } else if (a == 0x7B) {
             log.push_back("native " + hex(v));
         } else if (a == 0x7C) {

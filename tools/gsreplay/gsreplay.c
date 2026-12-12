@@ -31,6 +31,9 @@
      --pixel X,Y        the draws whose box covers frame buffer pixel (X,Y), with the pixel's colour and
                         Z after each (--fbp N: only those drawing into frame buffer page N)
      --vertices N       draw N's vertices
+     --events           the transfers (TRXDIR written: uploads, local copies such as the frame's to 0x2BC0,
+                        read-backs) and the vblanks (the shown buffers, DISPFB1 and 2), each with the draw that
+                        comes after it, as "event ..." lines after the draws
      --compare OTHER    the draws of another capture (or of --mode vif against --mode gif of the same
                         one, with --compare-mode), compared one by one: state and vertices
      --vu-round nearest VU1's float arithmetic rounds to nearest instead of toward zero (--mode vif)
@@ -39,13 +42,14 @@
                         (port/platform/vu1_hle*.c) or check (both, compared run by run: memory,
                         packets, registers, flags and clock)
      --diff N           with --mode vif: show up to N differing vertices of each differing packet (8)
-     --renderer gs|pc   who draws: paraLLEl-GS, the accurate GS (the default), or the PC renderer
-                        (port/gs/pc/), the one players get. With pc, --frames are at its scale, and
+     --renderer gs|pc|scene  who draws: paraLLEl-GS, the accurate GS (the default), the PC renderer
+                        (port/gs/pc/), the one players get, or the scene renderer (port/gs/scene/, under the PC
+                        renderer's shell: what pc takes below, but not the pixel trace). With pc, --frames are at its scale, and
                         these set it up as a player's settings.json does (the PC renderer's defaults
                         otherwise):
        --scale X[xY]    the surfaces' pixels a GS pixel is, across and down (settings' native_scale;
                         native_widescreen with widescreen makes X (4 * scale + 2) / 3: 6x4 at 4)
-       --msaa N --aniso N --lod ps2|scale|full --cutout-aa off|ssaa --2d ps2|smooth
+       --aniso N --lod ps2|scale|full --2d ps2|smooth --antialias off|fxaa|smaa|smaa_t2x
                         A capture holds no settings of the PC renderer's: give the player's.
                         With pc, --pixel X,Y traces one surface pixel of GS pixel (X,Y) of the frame buffer at
                         page --fbp N (0 by default): --sub SX,SY picks it in the GS pixel's block of the
@@ -54,6 +58,9 @@
                         test discarded it, a decal), each sample's Z against the Z stored before, and the
                         samples' Z and colour after the draw (read back by the GPU in a pass of its own)
        --decal-losses   (pc) each decal drawn again in magenta where it lost its depth test
+       --gpu-draws FILE (pc) the GPU's time by draw: every GPU interval (each batch one) written to FILE with
+                        the --list draws it was for (KF4_GPU_DRAWS, pcr.h's pcr_debug_gpu_draw); with --repeat,
+                        the numbers start again at 0 each time (tools/layer_inventory.py reads it)
    Pictures need a Vulkan GPU; --info, --list, --vertices and --compare do not. */
 #include <math.h>
 #include <stdarg.h>
@@ -62,16 +69,30 @@
 #include <string.h>
 #include <time.h>
 
+#include "port/antialias.h"
 #include "port/debug.h"
 #include "port/gs_capture_format.h"
 #include "port/host.h"
 #include "port/lz4_block.h"
 #include "port/mouse_lead.h"
 #include "port/platform.h"
+#include "port/profile.h"
 #include "port/render.h"
+#include "port/signs.h"
 #include "pcr.h"
+#include "scn.h"
+
+/* setenv is POSIX: Windows' CRT has _putenv_s (getenv sees both) */
+static void replay_setenv(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
 
 int port_gs_backend_open(void);
+void port_gs_backend_close(void);
 void *port_gs_backend_context(void);
 void port_gs_backend_gif(int path, const void *data, size_t bytes);
 void port_gs_backend_read_fifo(void *dst, uint32_t qwords);
@@ -168,14 +189,37 @@ int port_whole_frame(void) {
     return port_options.whole_frame;
 }
 
+int port_whole_fields(void) {
+    return port_options.whole_frame && !port_options.interlaced_menus;
+}
+
 /* (pcr_native.cpp: the mirror image cut at its water, as the game's default) */
 int port_reflection_clip(void) {
     return 1;
 }
 
+/* (port/platform/signs.c: a replay has no mods, so no finer sign pictures) */
+uint64_t port_sign_fingerprint(const uint8_t *indices, size_t count) {
+    (void)indices;
+    (void)count;
+    return 0;
+}
+
+int port_sign_finer(uint64_t fingerprint, const uint32_t **rgba, uint32_t *scale) {
+    (void)fingerprint;
+    (void)rgba;
+    (void)scale;
+    return 0;
+}
+
 /* (pcr.cpp's latency levers: a replay draws no pictures between, so never behind) */
 int port_interp_behind_lately(void) {
     return 0;
+}
+
+/* (pcr.cpp's camera budget: replay is untimed and has no interpolated pictures) */
+int port_frame_rate_hz(void) {
+    return 60;
 }
 
 static uint32_t current_program = 0xFFFFFFFEu; /* the VU1 program last started (KF4GS_MSCNT: MSCNT) */
@@ -204,8 +248,8 @@ static void die(const char *fmt, ...) {
 /* ---- Who draws ---------------------------------------------------------------------------------- */
 /* The PC renderer's settings (--renderer pc): what pcr.h's setters take; 0 leaves the renderer's default */
 typedef struct {
-    int scale_x, scale_y, msaa, aniso;
-    int lod, cutout_aa, mode_2d; /* GSN_* + 1 (0: the default) */
+    int scale_x, scale_y, aniso;
+    int lod, mode_2d, antialias; /* GSN_* + 1, PORT_AA_* + 1 (0: the default) */
 } PcSettings;
 
 /* paraLLEl-GS or the PC renderer, as the run calls them */
@@ -223,22 +267,27 @@ typedef struct {
 
 static int gs_open(const PcSettings *settings) {
     (void)settings;
-    return port_gs_backend_open();
+    if (!port_gs_backend_open()) {
+        return 0;
+    }
+    /* (its shader compiles stopped before exit unloads the driver: issue 340; this tool has one thread) */
+    if (atexit(port_gs_backend_close) != 0) {
+        fprintf(stderr, "kf4-gsreplay: atexit failed\n");
+    }
+    return 1;
 }
 
 static const Drawer gs_drawer = {"paraLLEl-GS",      gs_open,        port_gs_backend_gif, port_gs_backend_read_fifo,
                                  port_gs_backend_vsync, port_gs_backend_restore, port_gs_backend_vram};
 
-static int pc_open(const PcSettings *s) {
-    if (!pcr_open(NULL)) {
+/* (scene: the scene renderer under the PC renderer's shell, port/gs/scene/scn.h) */
+static int pc_open_as(const PcSettings *s, int scene) {
+    if (!(scene ? scn_open(NULL) : pcr_open(NULL))) {
         return 0;
     }
     pcr_set_native_draw(GSN_NATIVE_DRAW_PS2); /* (a capture's native draws are not fed to the PC renderer) */
     if (s->scale_x > 0) {
         pcr_set_scale(s->scale_x, s->scale_y > 0 ? s->scale_y : s->scale_x);
-    }
-    if (s->msaa > 0 && pcr_set_msaa(s->msaa) != s->msaa) {
-        fprintf(stderr, "kf4-gsreplay: this GPU draws at most %d samples here\n", pcr_set_msaa(s->msaa));
     }
     if (s->aniso > 0) {
         pcr_set_aniso(s->aniso);
@@ -246,15 +295,15 @@ static int pc_open(const PcSettings *s) {
     if (s->lod > 0) {
         pcr_set_lod(s->lod - 1);
     }
-    if (s->cutout_aa > 0) {
-        pcr_set_cutout_aa(s->cutout_aa - 1);
+    if (s->antialias > 0) {
+        pcr_set_antialias(s->antialias - 1);
     }
     if (s->mode_2d > 0) {
         pcr_set_2d(s->mode_2d - 1);
     }
     {
-        /* vblanks showing nothing first, until the settings are drawn with: the PC renderer takes its scale and MSAA at
-           a vblank (MSAA once its pipelines are made), and the capture's draws before would be drawn at 1x */
+        /* vblanks showing nothing first, until the settings are drawn with: the PC renderer takes its scale at a
+           vblank, and the capture's draws before would be drawn at 1x */
         static const uint64_t no_display[0xF0 / 8];
         struct timespec pause = {0, 20 * 1000 * 1000};
         int k;
@@ -273,6 +322,10 @@ static int pc_open(const PcSettings *s) {
     return 1;
 }
 
+static int pc_open(const PcSettings *s) {
+    return pc_open_as(s, 0);
+}
+
 static int pc_vsync(const uint64_t *privileged, int field, int want_pixels, PortGsFrame *frame) {
     return pcr_vsync(privileged, field, want_pixels ? GSN_WANT_PIXELS : 0, want_pixels ? frame : NULL);
 }
@@ -287,6 +340,14 @@ static int pc_restore(uint32_t type, const void *data, size_t size) {
 }
 
 static const Drawer pc_drawer = {"the PC renderer", pc_open, pcr_gif, pcr_read_fifo, pc_vsync, pc_restore, NULL};
+
+/* The scene renderer (port/gs/scene/scn.h): the PC renderer's shell with the scene renderer under it, the same calls */
+static int scene_open(const PcSettings *s) {
+    return pc_open_as(s, 1);
+}
+
+static const Drawer scene_drawer = {"the scene renderer", scene_open, pcr_gif, pcr_read_fifo, pc_vsync, pc_restore,
+                                    NULL};
 
 /* ---- The file ------------------------------------------------------------------------------------ */
 typedef struct {
@@ -363,8 +424,14 @@ static void load_capture(const char *path, Capture *c) {
             die("%s: a record runs past the end", path);
         }
         if (c->count == room) {
+            Record *grown;
+
             room = room ? room * 2 : 4096;
-            c->records = realloc(c->records, room * sizeof(Record));
+            grown = realloc(c->records, room * sizeof(Record));
+            if (grown == NULL) {
+                die("out of memory");
+            }
+            c->records = grown;
         }
         c->records[c->count].type = r.type;
         c->records[c->count].size = r.size;
@@ -374,6 +441,9 @@ static void load_capture(const char *path, Capture *c) {
         if (r.type == KF4GS_META && c->meta == NULL) {
             char *text = malloc(r.size + 1);
 
+            if (text == NULL) {
+                die("out of memory");
+            }
             memcpy(text, c->body + at - r.size, r.size);
             text[r.size] = 0;
             c->meta = text;
@@ -385,6 +455,13 @@ static void load_capture(const char *path, Capture *c) {
     if (c->meta == NULL) {
         c->meta = "";
     }
+}
+
+static void free_capture(Capture *c) {
+    free(c->body);
+    free(c->records);
+    free((char *)c->meta);
+    memset(c, 0, sizeof(*c));
 }
 
 static long long meta_int(const Capture *c, const char *key, long long fallback) {
@@ -520,7 +597,38 @@ typedef struct {
     int differs;
     /* a draw closed: its index (-1: none) */
     long closed;
+    /* --events: the transfers and vblanks, each with the draw that comes after it */
+    struct GifEvent {
+        uint32_t record, kind; /* 0 a transfer (TRXDIR written), 1 a vblank */
+        size_t before_draw;
+        uint64_t a, b, c, d;   /* transfer: BITBLTBUF, TRXPOS, TRXREG, TRXDIR; vblank: vblank, field, DISPFB1, DISPFB2 */
+    } *events;
+    size_t event_count, event_room;
 } Gif;
+
+static void free_gif(Gif *g) {
+    free(g->draws);
+    free(g->vertices);
+    free(g->events);
+    g->draws = NULL;
+    g->vertices = NULL;
+    g->events = NULL;
+}
+
+static void add_event(Gif *g, uint32_t kind, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    if (g->event_count == g->event_room) {
+        g->event_room = g->event_room ? g->event_room * 2 : 256;
+        g->events = realloc(g->events, g->event_room * sizeof(g->events[0]));
+    }
+    g->events[g->event_count].record = g->record;
+    g->events[g->event_count].kind = kind;
+    g->events[g->event_count].before_draw = g->count;
+    g->events[g->event_count].a = a;
+    g->events[g->event_count].b = b;
+    g->events[g->event_count].c = c;
+    g->events[g->event_count].d = d;
+    g->event_count++;
+}
 
 static void gif_init(Gif *g, const Capture *c) {
     size_t i;
@@ -657,6 +765,9 @@ static void gs_write(Gif *g, uint32_t address, uint64_t value) {
     }
     close_draw(g);
     g->reg[address & 0xFF] = value;
+    if (address == 0x53) {
+        add_event(g, 0, g->reg[0x50], g->reg[0x51], g->reg[0x52], value);
+    }
 }
 
 /* A PACKED qword written by descriptor `desc`, as its register's value */
@@ -772,6 +883,7 @@ typedef struct {
     const Capture *capture;
     int mode;
     int render;           /* 1: drawer draws the packets (and the pictures asked for) */
+    int gpu_draws;        /* --gpu-draws: each draw numbered for the PC renderer's GPU times */
     const Drawer *drawer;
     Gif gif;
     size_t cursor;        /* --mode vif: the next record not yet matched */
@@ -1026,7 +1138,7 @@ static void pixel_after(Run *r, long index) {
 }
 
 static int wants_draw_end(const Run *r) {
-    return r->draw_from >= 0 || r->pixel;
+    return r->draw_from >= 0 || r->pixel || r->gpu_draws;
 }
 
 static void draw_ended(Run *r, long index) {
@@ -1037,6 +1149,9 @@ static void draw_ended(Run *r, long index) {
     }
     if (r->pixel) {
         pixel_after(r, index);
+    }
+    if (r->gpu_draws) {
+        pcr_debug_gpu_draw((uint32_t)index + 1);
     }
 }
 
@@ -1049,13 +1164,16 @@ static void gs_gif(Run *r, int path, const void *data, size_t bytes) {
 
 /* Hands a transfer to the GS, read as it goes; split after each draw that something waits for */
 static void send(Run *r, uint32_t record, int path, const void *data, size_t bytes) {
-    const uint64_t *q = data;
+    const uint8_t *bytes_in = data;
     size_t n = bytes / 16, k, start = 0;
 
     r->gif.record = record;
     for (k = 0; k < n; k++) {
+        uint64_t q[2]; /* (a capture's records are only 4-byte aligned) */
+
+        memcpy(q, bytes_in + k * 16, sizeof(q));
         r->gif.qword = (uint32_t)k;
-        gif_qword(&r->gif, (uint32_t)path, q + k * 2);
+        gif_qword(&r->gif, (uint32_t)path, q);
         if (r->gif.closed >= 0) {
             long index = r->gif.closed;
 
@@ -1084,6 +1202,17 @@ static void vsync(Run *r, const Record *rec) {
     memcpy(&vblank, rec->data, 8);
     memcpy(&field, rec->data + 8, 4);
     r->last_vsync = rec;
+    {
+        /* (--events: the shown buffers, DISPFB1 and DISPFB2 of the register page after the 16-byte head) */
+        uint64_t dispfb1 = 0, dispfb2 = 0;
+
+        if (rec->size >= 16 + 0xA0) {
+            memcpy(&dispfb1, rec->data + 16 + 0x70, 8);
+            memcpy(&dispfb2, rec->data + 16 + 0x90, 8);
+        }
+        r->gif.record = (uint32_t)(rec - r->capture->records);
+        add_event(&r->gif, 1, vblank, field, dispfb1, dispfb2);
+    }
     if (!r->render) {
         return;
     }
@@ -1150,12 +1279,16 @@ static size_t packet_vertices(const void *data, size_t bytes, Vertex *out, size_
     memset(&scratch, 0, sizeof(scratch));
     scratch.closed = -1;
     for (k = 0; k < n; k++) {
-        gif_qword(&scratch, 1, (const uint64_t *)data + k * 2);
+        uint64_t q[2]; /* (a capture's records are only 4-byte aligned) */
+
+        memcpy(q, (const uint8_t *)data + k * 16, sizeof(q));
+        gif_qword(&scratch, 1, q);
     }
     count = scratch.vertex_count < room ? scratch.vertex_count : room;
-    memcpy(out, scratch.vertices, count * sizeof(Vertex));
-    free(scratch.vertices);
-    free(scratch.draws);
+    if (count > 0) {
+        memcpy(out, scratch.vertices, count * sizeof(Vertex));
+    }
+    free_gif(&scratch);
     return scratch.vertex_count;
 }
 
@@ -1399,10 +1532,51 @@ static void list_draw(const Run *r, long i) {
            (unsigned)(d->fba & 1), (unsigned)(d->pabe & 1));
     printf(" | TEX0 %016llX TEX1 %016llX CLAMP %011llX", (unsigned long long)d->tex0, (unsigned long long)d->tex1,
            (unsigned long long)d->clamp);
-    printf(" | SCISSOR %u,%u-%u,%u XYOFFSET %.4g,%.4g%s\n", (unsigned)(d->scissor & 0x7FF),
+    printf(" | SCISSOR %u,%u-%u,%u XYOFFSET %.4g,%.4g", (unsigned)(d->scissor & 0x7FF),
            (unsigned)((d->scissor >> 32) & 0x7FF), (unsigned)((d->scissor >> 16) & 0x7FF),
            (unsigned)((d->scissor >> 48) & 0x7FF), (d->xyoffset & 0xFFFF) / 16.0,
-           ((d->xyoffset >> 32) & 0xFFFF) / 16.0, d->differs ? " | DIFFERS from the recorded packet" : "");
+           ((d->xyoffset >> 32) & 0xFFFF) / 16.0);
+    if (d->prim & 0x10) {
+        /* the texels the vertices name: UV (FST), else S/Q and T/Q times the texture's size */
+        double u0 = 1e30, v0 = 1e30, u1 = -1e30, v1 = -1e30;
+        double tw = (double)(1u << ((d->tex0 >> 26) & 0xF)), th = (double)(1u << ((d->tex0 >> 30) & 0xF));
+        uint32_t k;
+
+        for (k = 0; k < d->vertices; k++) {
+            const Vertex *v = &r->gif.vertices[d->first_vertex + k];
+            double u, w;
+
+            if (d->prim & 0x100) {
+                u = v->u / 16.0;
+                w = v->v / 16.0;
+            } else {
+                float s, t, q;
+
+                memcpy(&s, &v->s, 4);
+                memcpy(&t, &v->t, 4);
+                memcpy(&q, &v->q, 4);
+                if (q == 0.0f || q != q) {
+                    q = 1.0f;
+                }
+                u = s / q * tw;
+                w = t / q * th;
+            }
+            if (u < u0) u0 = u;
+            if (u > u1) u1 = u;
+            if (w < v0) v0 = w;
+            if (w > v1) v1 = w;
+        }
+        if (d->vertices) {
+            printf(" | UV %.1f,%.1f-%.1f,%.1f", u0, v0, u1, v1);
+        }
+    }
+    if (d->vertices) {
+        /* the first vertex's colour (R G B A as RGBAQ holds them: a fill's, a tint's or the brightness') */
+        printf(" | RGBA %08X", r->gif.vertices[d->first_vertex].rgbaq);
+    }
+    /* what a full-screen pass's arithmetic depends on besides ALPHA: dithering and the colour's clamp */
+    printf(" | DTHE %u COLCLAMP %u", (unsigned)(d->dthe & 1), (unsigned)(d->colclamp & 1));
+    printf("%s\n", d->differs ? " | DIFFERS from the recorded packet" : "");
 }
 
 static void list_vertices(const Run *r, long i) {
@@ -1506,10 +1680,10 @@ static void usage(void) {
             "usage: kf4-gsreplay FILE.kf4gs [--info] [--mode gif|vif] [--frames] [--end-picture] [--out DIR] [--list]\n"
             "                    [--draw N | --draws A-B] [--zbuf] [--pixel X,Y [--fbp N]] [--vertices N]\n"
             "                    [--compare OTHER.kf4gs] [--compare-mode gif|vif] [--vu-round nearest]\n"
-            "                    [--vu1 interp|hle|check] [--diff N] [--limit N] [--repeat N] [--renderer gs|pc]\n"
-            "                    [--scale X[xY]] [--msaa N] [--aniso N] [--lod ps2|scale|full]\n"
-            "                    [--cutout-aa off|ssaa] [--2d ps2|smooth]\n"
-            "                    [--sub SX,SY] [--decal-losses]\n"
+            "                    [--vu1 interp|hle|check] [--diff N] [--limit N] [--repeat N] [--renderer gs|pc|scene]\n"
+            "                    [--scale X[xY]] [--aniso N] [--lod ps2|scale|full]\n"
+            "                    [--2d ps2|smooth] [--antialias off|fxaa|smaa|smaa_t2x]\n"
+            "                    [--sub SX,SY] [--decal-losses] [--gpu-draws FILE] [--events]\n"
             "(tools/README.md; the top of tools/gsreplay/gsreplay.c says what each does)\n");
     exit(2);
 }
@@ -1520,7 +1694,7 @@ int main(int argc, char **argv) {
     const char *file = NULL, *compare_file = NULL;
     int list = 0, show_info = 0, compare_mode = -1, limit = 50, i;
     PcSettings pc = {0};
-    int repeat = 1, decal_losses = 0;
+    int repeat = 1, decal_losses = 0, events = 0;
     long vertices = -1;
 
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
@@ -1538,10 +1712,18 @@ int main(int argc, char **argv) {
             show_info = 1;
         } else if (strcmp(a, "--list") == 0) {
             list = 1;
+        } else if (strcmp(a, "--events") == 0) {
+            events = 1;
         } else if (strcmp(a, "--frames") == 0) {
             run.frames = 1;
         } else if (strcmp(a, "--decal-losses") == 0) {
             decal_losses = 1;
+        } else if (strcmp(a, "--gpu-draws") == 0 && v != NULL) {
+            /* (read by the PC renderer's GPU times as they are made: before it opens) */
+            replay_setenv("KF4_GPU_DRAWS", v);
+            replay_setenv("KF4_GSN_GPU_TIME", "1");
+            run.gpu_draws = 1;
+            i++;
         } else if (strcmp(a, "--end-picture") == 0) {
             run.frames = 1;
             run.end_picture = 1;
@@ -1552,6 +1734,8 @@ int main(int argc, char **argv) {
                 run.drawer = &gs_drawer;
             } else if (strcmp(v, "pc") == 0) {
                 run.drawer = &pc_drawer;
+            } else if (strcmp(v, "scene") == 0) {
+                run.drawer = &scene_drawer;
             } else {
                 usage();
             }
@@ -1565,15 +1749,20 @@ int main(int argc, char **argv) {
                 usage();
             }
             i++;
-        } else if (strcmp(a, "--msaa") == 0 || strcmp(a, "--aniso") == 0) {
-            *(a[2] == 'm' ? &pc.msaa : &pc.aniso) = (int)strtol(v, NULL, 0);
+        } else if (strcmp(a, "--aniso") == 0) {
+            pc.aniso = (int)strtol(v, NULL, 0);
             i++;
-        } else if (strcmp(a, "--lod") == 0 || strcmp(a, "--cutout-aa") == 0 || strcmp(a, "--2d") == 0) {
+        } else if (strcmp(a, "--antialias") == 0) {
+            pc.antialias = port_antialias_from_name(v) + 1;
+            if (pc.antialias == 0) {
+                usage();
+            }
+            i++;
+        } else if (strcmp(a, "--lod") == 0 || strcmp(a, "--2d") == 0) {
             /* each setting's names, in its GSN_ constants' order */
-            static const char *const names[3][3] = {
-                {"ps2", "scale", "full"}, {"off", "ssaa", NULL}, {"ps2", "smooth", NULL}};
-            int which = a[2] == 'l' ? 0 : a[2] == 'c' ? 1 : 2;
-            int *field = which == 0 ? &pc.lod : which == 1 ? &pc.cutout_aa : &pc.mode_2d;
+            static const char *const names[2][3] = {{"ps2", "scale", "full"}, {"ps2", "smooth", NULL}};
+            int which = a[2] == 'l' ? 0 : 1;
+            int *field = which == 0 ? &pc.lod : &pc.mode_2d;
             int k;
 
             *field = 0;
@@ -1679,7 +1868,13 @@ int main(int argc, char **argv) {
     port_options.adapt_width = (int)meta_int(&capture, "adapt_width", 1);
     port_options.whole_frame = (int)meta_int(&capture, "whole_frame", 0);
     port_options.dump_dir = run.out;
-    run.render = run.frames || run.draw_from >= 0 || run.pixel;
+    run.render = run.frames || run.draw_from >= 0 || run.pixel || run.gpu_draws;
+    if (run.gpu_draws && run.drawer->vram != NULL) {
+        die("--gpu-draws times the PC renderer: add --renderer pc");
+    }
+    if (run.gpu_draws) {
+        port_profile_gpu_set_detail(1); /* (each batch's shader state, as KF4_GPU_DETAIL=1 names them) */
+    }
     if (run.render) {
         if (run.drawer->vram == NULL && run.draw_from >= 0) {
             die("--draw and --draws read the GS's memory, which %s does not keep: use --frames", run.drawer->name);
@@ -1706,17 +1901,23 @@ int main(int argc, char **argv) {
                    spot.sub_x, spot.sub_y);
         }
         run.frame.rgba = malloc(sizeof(uint32_t) * PORT_GS_FRAME_PIXELS);
+        if (run.frame.rgba == NULL) {
+            die("out of memory");
+        }
     }
     if (show_info && !list && !run.render && vertices < 0 && compare_file == NULL && run.mode == MODE_GIF) {
+        free_capture(&capture);
         return 0;
     }
     for (i = 0; i < repeat; i++) {
         if (i > 0) {
-            free(run.gif.draws);
-            free(run.gif.vertices);
+            free_gif(&run.gif);
         }
         if (run.pixel && run.drawer->vram == NULL) {
             pcr_debug_trace_draw(0);
+        }
+        if (run.gpu_draws) {
+            pcr_debug_gpu_draw(0);
         }
         run_capture(&run);
         if (run.pixel && run.drawer->vram == NULL) {
@@ -1726,12 +1927,39 @@ int main(int argc, char **argv) {
             end_picture(&run, repeat > 1 ? i : -1);
         }
     }
+    if (run.render && run.drawer->vram == NULL && (run.gpu_draws || getenv("KF4_GSN_GPU_TIME") != NULL)) {
+        pcr_print_stats(); /* (waits for the GPU: every interval written; the GPU time by kind) */
+    }
     printf("%zu draws, %zu vertices\n", run.gif.count, run.gif.vertex_count);
     if (list) {
         long d;
 
         for (d = 0; d < (long)run.gif.count; d++) {
             list_draw(&run, d);
+        }
+    }
+    if (events) {
+        size_t e;
+
+        for (e = 0; e < run.gif.event_count; e++) {
+            const struct GifEvent *ev = &run.gif.events[e];
+
+            if (ev->kind == 1) {
+                printf("event vblank rec %6u before %6zu vblank %llu field %llu dispfb1 fbp %u fbw %u psm %02X "
+                       "dispfb2 fbp %u fbw %u psm %02X\n",
+                       ev->record, ev->before_draw, (unsigned long long)ev->a, (unsigned long long)ev->b,
+                       (unsigned)(ev->c & 0x1FF), (unsigned)((ev->c >> 9) & 0x3F), (unsigned)((ev->c >> 15) & 0x1F),
+                       (unsigned)(ev->d & 0x1FF), (unsigned)((ev->d >> 9) & 0x3F), (unsigned)((ev->d >> 15) & 0x1F));
+            } else {
+                printf("event transfer rec %6u before %6zu dir %u sbp %u sbw %u spsm %02X dbp %u dbw %u dpsm %02X "
+                       "src %u,%u dst %u,%u size %ux%u\n",
+                       ev->record, ev->before_draw, (unsigned)(ev->d & 3), (unsigned)(ev->a & 0x3FFF),
+                       (unsigned)((ev->a >> 16) & 0x3F), (unsigned)((ev->a >> 24) & 0x3F),
+                       (unsigned)((ev->a >> 32) & 0x3FFF), (unsigned)((ev->a >> 48) & 0x3F),
+                       (unsigned)((ev->a >> 56) & 0x3F), (unsigned)(ev->b & 0x7FF), (unsigned)((ev->b >> 16) & 0x7FF),
+                       (unsigned)((ev->b >> 32) & 0x7FF), (unsigned)((ev->b >> 48) & 0x7FF),
+                       (unsigned)(ev->c & 0xFFF), (unsigned)((ev->c >> 32) & 0xFFF));
+            }
         }
     }
     if (vertices >= 0) {
@@ -1752,7 +1980,15 @@ int main(int argc, char **argv) {
         b.mode = compare_mode >= 0 ? compare_mode : run.mode;
         run_capture(&b);
         compare(&run, &b, limit);
+        free_gif(&b.gif);
+        free(b.frame.rgba);
+        if (compare_file != NULL) {
+            free_capture(&other);
+        }
     }
     fflush(stdout);
+    free_gif(&run.gif);
+    free(run.frame.rgba);
+    free_capture(&capture);
     return 0;
 }

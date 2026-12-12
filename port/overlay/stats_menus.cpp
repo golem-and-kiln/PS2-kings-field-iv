@@ -24,10 +24,15 @@
 #include "imgui.h"
 #include "kf4_menu_art.h"
 
+#ifdef KF4_HAVE_PLAYER_UI
+#include "../ui/ui_assets.hpp" // the menu's Mincho, carried inside the game
+#endif
+
 #include "stats_menus.h"
 
 extern "C" {
 #include "port/host.h"
+#include "port/own_text.h"
 #include "port/stats.h"
 }
 
@@ -42,7 +47,7 @@ const ImVec4 colour_head(0.62f, 0.70f, 0.82f, 1.0f);
 const ImVec4 colour_bad(0.88f, 0.52f, 0.46f, 1.0f);
 const ImVec4 colour_good(0.64f, 0.80f, 0.60f, 1.0f);
 
-const char *const ailment_names[6] = {"Poison", "Paralysis", "Darkness", "Curse", "Slow", "Magic seal"};
+const char *const ailment_names[6] = {OWN_WORD("Poison"), OWN_WORD("Paralysis"), OWN_WORD("Darkness"), OWN_WORD("Curse"), OWN_WORD("Slow"), OWN_WORD("Magic seal")};
 
 // ---- The places (the 640 x 448 picture of the menus) -----------------------------------------------
 struct Box {
@@ -86,9 +91,10 @@ Frame frame_of(int x, int y, int width, int height) {
         px = vp->Pos.x, py = vp->Pos.y, pw = vp->Size.x, ph = vp->Size.y;
     }
     Frame f;
-    if (port_widescreen()) { // the menus keep their 4:3 shape in the middle (docs/port/README.md, "Widescreen")
-        f.x0 = px + pw * 0.125f;
-        f.sx = pw * 0.75f / 640.0f;
+    if (port_widescreen()) { // the menus keep their 4:3 shape in the middle (port/platform/gs.c, "Widescreen")
+        float squeeze = port_widescreen_squeeze();
+        f.x0 = px + pw * (1.0f - squeeze) / 2.0f;
+        f.sx = pw * squeeze / 640.0f;
     } else {
         f.x0 = px;
         f.sx = pw / 640.0f;
@@ -106,6 +112,7 @@ struct Row {
     std::string label, value; // ROW_PAIR: label left, value right; ROW_TEXT, ROW_HEAD: label alone
     ImVec4 colour = colour_text;
     float fraction = -1.0f; // ROW_PAIR: a bar under it, 0 to 1
+    bool divider_before = false; // a short rule between equipment effect groups
 };
 
 struct Block {
@@ -170,6 +177,18 @@ Layout layout(const Block &b, const Frame &f, float size, bool force) {
     auto room = [&]() { return y + pitch <= hi.y + pitch * 0.25f; };
     out.top = y;
     for (const Row &row : b.rows) {
+        if (row.divider_before) {
+            float spacing = std::max(2.0f, std::floor(size * 0.5f));
+            if (y + spacing + pitch > hi.y + pitch * 0.25f) {
+                out.fits = false;
+                break;
+            }
+            float right = right_at(y);
+            out.bars.push_back({lo.x, lo.x + (right - lo.x) * 0.65f,
+                                std::floor(y + spacing * 0.5f),
+                                std::max(1.0f, std::floor(size * 0.06f)), 1.0f});
+            y += spacing;
+        }
         if (!room()) {
             out.fits = false;
             break;
@@ -328,7 +347,7 @@ std::string ailments_running(const PortStatsSnapshot &s) {
         int frames = s.ailment_frames[i] * 3 / (s.ailment_wear_thirds > 0 ? s.ailment_wear_thirds : 3);
         if (!out.empty())
             out += ", ";
-        out += format("%s %.0f s", ailment_names[i], std::ceil(seconds(frames)));
+        out += format(port_own_text("%s %.0f s"), port_own_text(ailment_names[i]), std::ceil(seconds(frames)));
     }
     return out;
 }
@@ -337,22 +356,26 @@ std::string ailments_running(const PortStatsSnapshot &s) {
 void progress_rows(const PortStatsSnapshot &s, std::vector<Row> &rows, bool weapon) {
     if (s.level_to > 0) {
         int span = s.level_to - s.level_from;
-        rows.push_back(pair("Next level", format("%d exp%s", s.level_to - s.experience, s.fortune ? " (x2)" : ""),
+        rows.push_back(pair(port_own_text("Next level"),
+                            format(port_own_text("%d exp%s"), s.level_to - s.experience, s.fortune ? " (x2)" : ""),
                             span > 0 ? (float)(s.experience - s.level_from) / (float)span : 1.0f));
     }
     if (s.power_base < 999)
-        rows.push_back(pair("Next Physical", format("%d hits", 100 - s.power_uses), s.power_uses / 100.0f));
+        rows.push_back(pair(port_own_text("Next Physical"), format(port_own_text("%d hits"), 100 - s.power_uses),
+                            s.power_uses / 100.0f));
     if (s.magic_base < 999)
-        rows.push_back(pair("Next Magical", format("%d spells", 100 - s.magic_uses), s.magic_uses / 100.0f));
+        rows.push_back(pair(port_own_text("Next Magical"), format(port_own_text("%d spells"), 100 - s.magic_uses),
+                            s.magic_uses / 100.0f));
     const PortStatsItem &w = s.items[0];
     if (weapon && !w.none) {
         // Player_CountWeaponUse: the weapon's level rises at 180 and 480 hits
         if (w.weapon_level < 3) {
             int from = w.weapon_level == 1 ? 0 : 180, to = w.weapon_level == 1 ? 180 : 480;
-            rows.push_back(pair(format("Weapon level %d", w.weapon_level), format("%d hits", to - w.weapon_uses),
+            rows.push_back(pair(format(port_own_text("Weapon level %d"), w.weapon_level),
+                                format(port_own_text("%d hits"), to - w.weapon_uses),
                                 (float)(w.weapon_uses - from) / (float)(to - from)));
         } else {
-            rows.push_back(pair("Weapon level", "3 (the most)"));
+            rows.push_back(pair(port_own_text("Weapon level"), port_own_text("3 (max)")));
         }
     }
 }
@@ -381,58 +404,78 @@ void equipment(ImDrawList *dl, const Frame &f, const PortStatsSnapshot &s, float
     if (!w.none) {
         if (w.weapon_level < 3) {
             int from = w.weapon_level == 1 ? 0 : 180, to = w.weapon_level == 1 ? 180 : 480;
-            top.rows.push_back(pair(format("Weapon level %d", w.weapon_level), format("%d / %d hits", w.weapon_uses, to),
+            top.rows.push_back(pair(format(port_own_text("Weapon level %d"), w.weapon_level),
+                                    format(port_own_text("%d / %d hits"), w.weapon_uses, to),
                                     (float)(w.weapon_uses - from) / (float)(to - from)));
         } else {
-            top.rows.push_back(pair("Weapon level 3", "the most"));
+            top.rows.push_back(pair(port_own_text("Weapon level 3"), port_own_text("max")));
         }
     }
     std::string ill = ailments_running(s);
-    top.rows.push_back(pair("Ailments", ill.empty() ? "none" : ill, -1.0f, ill.empty() ? colour_text : colour_bad));
+    top.rows.push_back(pair(port_own_text("Ailments"), ill.empty() ? port_own_text("none") : ill, -1.0f,
+                            ill.empty() ? colour_text : colour_bad));
     std::string guards;
     for (int i = 0; i < 6; i++) {
         if (s.ailment_defence[i] <= 0)
             continue;
         if (!guards.empty())
             guards += ", ";
-        guards += format("%s %d%%", ailment_names[i], s.ailment_defence[i]);
+        guards += format("%s %d%%", port_own_text(ailment_names[i]), s.ailment_defence[i]);
     }
     if (!guards.empty())
-        top.rows.push_back(pair("Guards", guards, -1.0f, colour_good));
+        top.rows.push_back(pair(port_own_text("Guards"), guards, -1.0f, colour_good));
 
     // left of the figure: each piece's wear (LevelRecord.level: the percent its values count at)
-    static const char *const slots[PORT_STATS_SLOTS] = {"Weapon", "Shield", "Head",  "Chest", "Hands",
-                                                        "Legs",   "Ring",   "Wrist", "Neck"};
+    static const char *const slots[PORT_STATS_SLOTS] = {OWN_WORD("Weapon"), OWN_WORD("Shield"), OWN_WORD("Head"),  OWN_WORD("Body"), OWN_WORD("Hands"),
+                                                        OWN_WORD("Legs"),   OWN_WORD("Ring"),   OWN_WORD("Wrist"), OWN_WORD("Neck")};
     if (port_stats_options.durability) {
-        left.rows.push_back(head("Durability"));
+        left.rows.push_back(head(port_own_text("Durability")));
         bool any = false;
         for (int i = 0; i < PORT_STATS_SLOTS; i++) {
             const PortStatsItem &it = s.items[i];
             if (it.none || !it.wears)
                 continue;
             ImVec4 c = it.durability >= 90 ? colour_text : it.durability >= 70 ? ImVec4(0.88f, 0.78f, 0.48f, 1) : colour_bad;
-            left.rows.push_back(pair(slots[i], format("%d%%", it.durability), -1.0f, c));
+            left.rows.push_back(pair(port_own_text(slots[i]), format("%d%%", it.durability), -1.0f, c));
             any = true;
         }
         if (!any)
-            left.rows.push_back(line("nothing worn wears", colour_label));
+            left.rows.push_back(line(port_own_text("none"), colour_label));
     }
 
     // right of it: what is worn does that the game never says
-    right.rows.push_back(head("Effects"));
+    right.rows.push_back(head(port_own_text("Effects")));
     size_t before = right.rows.size();
-    for (int i = 0; i < s.effect_count; i++)
-        right.rows.push_back(line(s.effects[i].text));
+    // Data bonuses and code-defined effects arrive separately. Keep the same item's
+    // descriptions together, in first-seen order, with a rule only between items.
+    std::vector<std::string> items;
+    for (int i = 0; i < s.effect_count; i++) {
+        std::string item = s.effects[i].item;
+        if (!item.empty() && std::find(items.begin(), items.end(), item) != items.end())
+            continue;
+        items.push_back(item);
+        Row first = line(s.effects[i].text);
+        first.divider_before = right.rows.size() > before;
+        right.rows.push_back(first);
+        if (!item.empty())
+            for (int j = i + 1; j < s.effect_count; j++)
+                if (item == s.effects[j].item)
+                    right.rows.push_back(line(s.effects[j].text));
+    }
+    // The following rates are totals across equipment, so keep them in their own group.
+    size_t rates_begin = right.rows.size();
     if (s.hp_regen_period)
-        right.rows.push_back(line(format("HP +1 every %.1f s", seconds(s.hp_regen_period)), colour_good));
+        right.rows.push_back(line(format(port_own_text("HP +1 every %.1f s"), seconds(s.hp_regen_period)), colour_good));
     if (s.hp_drain_period)
-        right.rows.push_back(line(format("HP -1 every %.1f s", seconds(s.hp_drain_period)), colour_bad));
+        right.rows.push_back(line(format(port_own_text("HP -1 every %.1f s"), seconds(s.hp_drain_period)), colour_bad));
     if (s.mp_regen_period)
-        right.rows.push_back(line(format("MP +1 every %.1f s", seconds(s.mp_regen_period)), colour_good));
+        right.rows.push_back(line(format(port_own_text("MP +1 every %.1f s"), seconds(s.mp_regen_period)), colour_good));
     if (s.mp_drain_period)
-        right.rows.push_back(line(format("MP -1 every %.1f s", seconds(s.mp_drain_period)), colour_bad));
+        right.rows.push_back(line(format(port_own_text("MP -1 every %.1f s"), seconds(s.mp_drain_period)), colour_bad));
+    if (rates_begin > before && right.rows.size() > rates_begin)
+        right.rows[rates_begin].divider_before = true;
     if (right.rows.size() == before)
-        right.rows.push_back(line("none", colour_label));
+        right.rows.push_back(line(port_own_text("none"), colour_label));
 
     // one size for the three, the largest each allows, but not under the least
     float most = 13.5f * f.sy, least = 8.5f * f.sy, size = most;
@@ -466,13 +509,27 @@ int shown_screen;
 
 void stats_menus_fonts() {
     ImGuiIO &io = ImGui::GetIO();
-    // a serif like the game's menu text; the overlay's own font stays the default (the first)
+    // the player menu's Mincho (port/ui/res/fonts), the game's own letters' font, the same on every computer; the
+    // overlay's own font stays the default (the first)
+#ifdef KF4_HAVE_PLAYER_UI
+    if (const UiAsset *mincho = ui_asset("fonts/HolylandMincho.ttf")) {
+        ImFontConfig config;
+        config.FontDataOwnedByAtlas = false; // (the game's own array, never freed)
+        serif = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char *>(mincho->data), int(mincho->size), 24.0f,
+                                               &config);
+        if (serif != nullptr)
+            return;
+    }
+#endif
+    // else a serif from the system, like the game's menu text
     static const char *const candidates[] = {
         "C:/Windows/Fonts/timesbd.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/liberation-serif/LiberationSerif-Regular.ttf",
+        "/usr/share/fonts/liberation-serif-fonts/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/TTF/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        "/usr/share/fonts/dejavu-serif-fonts/DejaVuSerif.ttf",
         "/usr/share/fonts/TTF/DejaVuSerif.ttf",
     };
     for (const char *path : candidates) {

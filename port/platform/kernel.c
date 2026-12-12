@@ -10,7 +10,8 @@
    vblank) and a little at the calls the game polls in loops; between two kernel calls it stands still.
    So the game sees the same timer counts, fields and interrupts on every run with the same input.
    --fast lets the host run ahead of 59.94 vblanks a second; otherwise each vblank waits for the
-   host's clock to catch up.
+   host's clock to catch up. --game-speed divides the host's time per EE time: 2, each vblank, timer
+   and animation twice as fast as on the PS2 (port_vblank_wall_seconds; the pictures stay at 1x's rate, port_interp_schedule).
 
    Interrupt handlers run in the kernel calls, on the stack of the thread that made the call, as the
    EE runs them on the interrupted thread's. What they make ready runs once they return.
@@ -44,6 +45,7 @@
 #include "port/quicksave.h"
 #include "port/teleport.h"
 #include "port/render.h"
+#include "port/zones.h"
 
 #define MAX_THREADS 64
 #define MAX_SEMAS 64
@@ -302,8 +304,14 @@ static int bad_cause(int cause) {
 
 /* ---- Time ------------------------------------------------------------------------------------ */
 static double pace_start_wall;
+static double paced_speed; /* the game's clock pace_start_wall counts at (port_game_speed) */
 static int play_started; /* (the first native draw has been made: vblank_start) */
 static int precompile_waited; /* (the first vblank waited for the pipelines made before play) */
+
+/* The host's seconds that many of the game's (--game-speed: 2, half of them) */
+static double host_seconds(double game_seconds) {
+    return game_seconds / port_game_speed();
+}
 
 static void wake_vsync_waiters(void);
 static void frame_end(void);
@@ -338,35 +346,31 @@ static void hitch_vblank(void) {
     hash0 = (double)rd_stats.hash_bytes;
 }
 
-/* The profiler (Shift+P, port/include/port/profile.h): the game's work since the last vblank was done
-   with, that is not its wait for this one; a vblank's work over two vblanks' time is a hitch */
-static uint64_t profile_resumed_ns, profile_disc_ns;
+/* (the game's thread) The frame profiler's zones: the game's work from one vblank to the next, and its time in
+   the vblank between (the pacing's wait, the picture shown, the window's events) */
+static ZoneId game_work_zone, game_vblank_zone;
+static int game_work_open, game_vblank_open;
 
-static void profile_vblank(void) {
-    uint64_t now, work, disc;
-    char text[PROFILE_HITCH_TEXT];
-
-    port_profile_vblank();
-    if (!port_profile_on()) {
-        profile_resumed_ns = 0;
-        return;
+static void zone_vblank(void) {
+    if (game_work_zone == ZONE_NONE) {
+        game_work_zone = port_zone_id("game: its work between vblanks", ZONE_WORK);
+        game_vblank_zone = port_zone_id("game: in the vblank (pacing, the picture shown)", ZONE_WAIT);
     }
-    now = port_profile_now_ns();
-    disc = port_profile_read().ns[PROFILE_DISC];
-    if (profile_resumed_ns != 0) {
-        work = now - profile_resumed_ns;
-        port_profile_add(PROFILE_GAME, work);
-        if (work > 2 * 16683000u) {
-            snprintf(text, sizeof(text), "vblank %llu: the game's thread %.1f ms (disc reads %.1f ms)",
-                     (unsigned long long)vblank_count, (double)work / 1e6, (double)(disc - profile_disc_ns) / 1e6);
-            port_profile_hitch(text);
-        }
+    if (game_work_open) {
+        port_zone_end(game_work_zone);
+        game_work_open = 0;
     }
-    profile_disc_ns = disc;
+    game_vblank_open = port_zone_begin(game_vblank_zone);
 }
 
-static void profile_resume(void) {
-    profile_resumed_ns = port_profile_on() ? port_profile_now_ns() : 0;
+static void zone_resume(void) {
+    if (game_vblank_open) {
+        port_zone_end(game_vblank_zone);
+        game_vblank_open = 0;
+    }
+    if (game_work_zone != ZONE_NONE) {
+        game_work_open = port_zone_begin(game_work_zone);
+    }
 }
 
 /* Until `until` (the wall time): asleep, the mouse read every half millisecond meanwhile with --frame-rate above 30
@@ -393,7 +397,7 @@ static void vblank_start(void) {
     int have_due = 0;
 
     hitch_vblank();
-    profile_vblank();
+    zone_vblank();
     vblank_count++;
     port_profile_run_vblank(vblank_count);
     if (!port_options.fast) {
@@ -424,14 +428,40 @@ static void vblank_start(void) {
     raise_intc(INTC_VBLANK_S);
     wake_vsync_waiters();
     port_audio_sync(ee_cycle);
-    if (have_due && due > port_wall_seconds()) {
-        uint32_t float_mode = port_host_float_begin();
+    if (!port_options.fast) {
+        double game_s = (double)ee_cycle / (double)EE_BUS_HZ;
+        double speed = port_game_speed();
+        double now = port_wall_seconds();
 
-        port_dmac_game_sleeps(1);
-        port_video_wait(due);
-        wait_reading_mouse(due);
-        port_host_float_end(float_mode);
-        port_dmac_game_sleeps(0);
+        if (speed != paced_speed) {
+            /* the game's clock changed while it ran (the player menu's Game speed, the overlay's
+               KF4_SET_AT game_speed=, the play leaving off - a pause, a message, a menu or a movie
+               holding its own 1x): count the vblanks from here again, so the next one is a period of
+               the new speed away, not of the old one */
+            paced_speed = speed;
+            pace_start_wall = now - host_seconds(game_s);
+        }
+        double due = pace_start_wall + host_seconds(game_s);
+
+        if (now - due > 0.25) {
+            /* the host fell behind (a breakpoint, a slow load): start counting again from here */
+            pace_start_wall = now - host_seconds(game_s);
+            due = now;
+        }
+        /* the vblank's picture is shown at due; with --frame-rate above 60 the window shows the
+           pictures between the last vblank and this one while it waits */
+        port_video_vblank(vblank_count, due);
+        if (due > now) {
+            uint32_t float_mode = port_host_float_begin();
+
+            port_dmac_game_sleeps(1);
+            port_video_wait(due);
+            wait_reading_mouse(due);
+            port_host_float_end(float_mode);
+            port_dmac_game_sleeps(0);
+        }
+    } else {
+        port_video_vblank(vblank_count, port_wall_seconds());
     }
     /* the pad (mouse look), the window and the overlay are the host's: its float mode */
     mode = port_host_float_begin();
@@ -457,13 +487,20 @@ static void vblank_start(void) {
 
             mode = port_host_float_begin();
             port_video_show_blank();
+            double logged = t0;
             while (port_gs_shaders_running()) {
                 port_sleep(1.0 / 60.0);
                 port_pad_poll();
                 port_video_present();
+                if (port_wall_seconds() - logged >= 10.0) {
+                    int done = 0, total = 0;
+                    logged = port_wall_seconds();
+                    port_gs_shaders_building(&done, &total);
+                    fprintf(stderr, "[gs] building shaders: %d of %d after %.0f s\n", done, total, logged - t0);
+                }
             }
             port_host_float_end(mode);
-            pace_start_wall = port_wall_seconds() - (double)ee_cycle / (double)EE_BUS_HZ;
+            pace_start_wall = port_wall_seconds() - host_seconds((double)ee_cycle / (double)EE_BUS_HZ);
             fprintf(stderr, "[gs] the game waited %.2f s for the pipelines made before play\n", port_wall_seconds() - t0);
         }
     }
@@ -479,7 +516,7 @@ static void vblank_start(void) {
                 port_video_present();
             }
             port_host_float_end(mode);
-            pace_start_wall = port_wall_seconds() - (double)ee_cycle / (double)EE_BUS_HZ;
+            pace_start_wall = port_wall_seconds() - host_seconds((double)ee_cycle / (double)EE_BUS_HZ);
             fprintf(stderr, "[gs] play waited %.2f s for the pipelines made ahead\n", port_wall_seconds() - t0);
         }
     }
@@ -491,9 +528,9 @@ static void vblank_start(void) {
             port_video_present();
         }
         port_host_float_end(mode);
-        pace_start_wall = port_wall_seconds() - (double)ee_cycle / (double)EE_BUS_HZ;
+        pace_start_wall = port_wall_seconds() - host_seconds((double)ee_cycle / (double)EE_BUS_HZ);
     }
-    profile_resume();
+    zone_resume();
     /* A save state is taken here, between two fields, with every thread in a kernel call: the host's
        thread takes it while this one waits (port_kernel_run), and a state loaded later goes on from
        this point. */
@@ -715,6 +752,7 @@ void port_kernel_init(void) {
     next_vblank_start = FIELD_CYCLES_X5 / 5;
     next_vblank_end = UINT64_MAX;
     pace_start_wall = port_wall_seconds();
+    paced_speed = port_game_speed();
 }
 
 /* The main thread: the game's main, on a fiber of its own */
@@ -970,6 +1008,9 @@ int DeleteSema(int id) {
     return id;
 }
 
+#ifdef __APPLE__
+#define signal kernel_sema_signal /* (macOS's <stdlib.h> declares the C library's signal()) */
+#endif
 /* Signals a semaphore: hands it to its first waiter, or counts it. */
 static int signal(int id) {
     Sema *s = sema_of(id);
@@ -1151,6 +1192,7 @@ static void frame_end(void) {
     if (port_options.frames > 0 && vblank_count >= (uint64_t)port_options.frames) {
         port_event("stop: %lld vblanks run", port_options.frames);
         port_gs_finish();
+        port_print_stats();
 #ifdef KF4_PGO_GENERATE
         write_profile();
 #endif
@@ -1178,6 +1220,6 @@ void port_kernel_state(PortStateIo *io) {
     PORT_STATE(io, intc_pending);
     if (io->loading) {
         /* the vblanks are paced from here on */
-        pace_start_wall = port_wall_seconds() - (double)ee_cycle / (double)EE_BUS_HZ;
+        pace_start_wall = port_wall_seconds() - host_seconds((double)ee_cycle / (double)EE_BUS_HZ);
     }
 }

@@ -16,11 +16,21 @@
          neighbouring map (0xFFFF: none), u8 the current map's origin that leads to it (0xFF: none),
          u8 flags: bit 0 it was set up, not only read, bit 1 the file was made by a tool
          (tools/map_tour.py), not by the game: the neighbour is worked out from the position, and
-         the player put on the floor there (QUICK_INFO_SIZE, 68 bytes). The block's size
+         the player put on the floor there (68 bytes); then u8 how many maps' live worlds follow (0 to 2),
+         3 bytes 0, and per map (140 bytes): u8 its tag, u8 its spawn count, u8 its
+         fixed item count, u8 0, u64 a bit per fixed item lying in it, u8[128] PORT_QUICK_SPAWN_ bits
+         per spawn (PORT_QUICK_INFO_SIZE, 352 bytes, packed by port/platform/quick_info.c; a file without them loads with the world made afresh,
+         as the game makes it when it sets a map up). The block's size
          is the format's minor version: a later one may append more, and a reader takes what it knows
          and skips the rest, so a file of any block size loads in every build of format version 1 (a
          64-byte one with no neighbour known: the game works it out from the position).
-         then the save image, exactly as Game_WriteSaveImage made it (the memory card's bytes). */
+         then the save image, exactly as Game_WriteSaveImage made it (the bytes a save point's save holds).
+
+   Beside a slot's file, quick<N>.kf4state: the save state taken at the vblank after it (port/platform/
+   savestate.c), which a load uses when this build made it (port_quick_load_exact). A save removes the old
+   state first, so a state is never older than its image. The history's copy of a slot's save gets a copy of
+   that state beside it too (history-<n>.kf4state), and a load from any file uses the state beside it the same
+   way. */
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -35,18 +45,25 @@
 #endif
 
 #include "port/platform.h"
+#include "port/file_replace.h"
 #include "port/automap.h"
+#include "port/hands.h"
 #include "port/weapon_sets.h"
 #include "port/quick_slots.h"
 #include "port/bestiary.h"
+#include "port/quick_history.h"
+#include "port/quick_info.h"
+#include "port/mod_api.h"
 #include "port/quicksave.h"
+#include "port/own_text.h"
+#include "port/savestate.h"
 #include "port/settings.h"
 
 #define QUICK_MAGIC "KF4QUICK"
 #define QUICK_VERSION 1u
 #define QUICK_HEADER_SIZE 40u
-#define QUICK_INFO_SIZE 68u     /* the PC block written now */
-#define QUICK_INFO_SIZE_MIN 64u /* the first files' (no neighbour) */
+#define QUICK_INFO_SIZE PORT_QUICK_INFO_SIZE
+#define QUICK_INFO_SIZE_MIN PORT_QUICK_INFO_SIZE_MIN
 #define QUICK_IMAGE_MAGIC 0x15400u
 #define QUICK_IMAGE_MAX 0x20000u
 #define REQUEST_VBLANKS 60 /* a key's request that the game has not taken by then is dropped */
@@ -67,7 +84,7 @@ typedef struct {
 } Request;
 
 static Request request;
-static char message[512] = "no quick save taken or loaded yet";
+static char message[512] = "";
 static PortQuickInfo expected; /* what the last load should give */
 
 typedef struct {
@@ -89,7 +106,7 @@ static void set_message(const char *fmt, ...) {
     uint32_t mode = port_host_float_begin(); /* (printf rounds as MXCSR says) */
 
     va_start(args, fmt);
-    vsnprintf(text, sizeof(text), fmt, args);
+    vsnprintf(text, sizeof(text), port_own_text(fmt), args); /* (shown: in the language played) */
     va_end(args);
     port_host_float_end(mode);
     if (strcmp(text, message) != 0) {
@@ -99,7 +116,7 @@ static void set_message(const char *fmt, ...) {
 }
 
 const char *port_quick_message(void) {
-    return message;
+    return message[0] != 0 ? message : port_own_text(OWN_WORD("no quick save taken or loaded yet"));
 }
 
 int port_quick_slot(void) {
@@ -126,6 +143,17 @@ static void slot_path(char *out, size_t size, int slot, int create) {
     snprintf(out + strlen(out), size - strlen(out), "/quick%d.kf4quick", slot);
 }
 
+/* a quick save's exact state, beside its file: name.kf4quick's is name.kf4state */
+static void state_beside(char *out, size_t size, const char *quick_path) {
+    static const char suffix[] = ".kf4quick";
+    size_t length = strlen(quick_path), stem = length;
+
+    if (length >= sizeof(suffix) - 1 && strcmp(quick_path + length - (sizeof(suffix) - 1), suffix) == 0) {
+        stem = length - (sizeof(suffix) - 1);
+    }
+    snprintf(out, size, "%.*s.kf4state", (int)stem, quick_path);
+}
+
 static void target_path(char *out, size_t size, const Request *r, int create) {
     if (r->path != NULL) {
         snprintf(out, size, "%s", r->path);
@@ -136,11 +164,11 @@ static void target_path(char *out, size_t size, const Request *r, int create) {
 
 static void request_name(char *out, size_t size, const Request *r) {
     if (r->kind == PORT_QUICK_TELEPORT) {
-        snprintf(out, size, "to map %03d (%s)", r->map, r->label);
+        snprintf(out, size, port_own_text(OWN_WORD("to map %03d (%s)")), r->map, port_own_text(r->label));
     } else if (r->path != NULL) {
         snprintf(out, size, "%s", r->path);
     } else {
-        snprintf(out, size, "quick save %d", r->slot);
+        snprintf(out, size, port_own_text(OWN_WORD("quick save %d")), r->slot);
     }
 }
 
@@ -157,27 +185,12 @@ static void put64(uint8_t *p, uint64_t v) {
     put32(p + 4, (uint32_t)(v >> 32));
 }
 
-static void putf(uint8_t *p, float f) {
-    uint32_t v;
-
-    memcpy(&v, &f, 4);
-    put32(p, v);
-}
-
 static uint32_t get32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
 static uint64_t get64(const uint8_t *p) {
     return (uint64_t)get32(p) | (uint64_t)get32(p + 4) << 32;
-}
-
-static float getf(const uint8_t *p) {
-    uint32_t v = get32(p);
-    float f;
-
-    memcpy(&f, &v, 4);
-    return f;
 }
 
 static uint64_t hash_bytes(uint64_t h, const uint8_t *data, size_t size) {
@@ -189,73 +202,21 @@ static uint64_t hash_bytes(uint64_t h, const uint8_t *data, size_t size) {
     return h;
 }
 
-static void pack_info(uint8_t *p, const PortQuickInfo *info) {
-    int i;
-
-    memset(p, 0, QUICK_INFO_SIZE);
-    put64(p + 0, (uint64_t)info->time);
-    put32(p + 8, (uint32_t)info->map_tag);
-    for (i = 0; i < 3; i++) {
-        putf(p + 12 + 4 * i, info->position[i]);
-        putf(p + 24 + 4 * i, info->rotation[i]);
-    }
-    put32(p + 36, (uint32_t)info->hp);
-    put32(p + 40, (uint32_t)info->hp_max);
-    put32(p + 44, (uint32_t)info->mp);
-    put32(p + 48, (uint32_t)info->mp_max);
-    put32(p + 52, (uint32_t)info->level);
-    put32(p + 56, (uint32_t)info->gold);
-    put32(p + 60, info->play_seconds);
-    p[64] = (uint8_t)(info->neighbour_origin < 0 ? 0xFF : info->neighbour_map);
-    p[65] = (uint8_t)(info->neighbour_origin < 0 ? 0xFF : info->neighbour_map >> 8);
-    p[66] = (uint8_t)(info->neighbour_origin < 0 ? 0xFF : info->neighbour_origin);
-    p[67] = (uint8_t)(info->neighbour_origin >= 0 && info->neighbour_set_up);
-}
-
-static void unpack_info(const uint8_t *p, uint32_t size, PortQuickInfo *info) {
-    int i;
-
-    memset(info, 0, sizeof(*info));
-    info->time = (int64_t)get64(p + 0);
-    info->map_tag = (int32_t)get32(p + 8);
-    for (i = 0; i < 3; i++) {
-        info->position[i] = getf(p + 12 + 4 * i);
-        info->rotation[i] = getf(p + 24 + 4 * i);
-    }
-    info->hp = (int32_t)get32(p + 36);
-    info->hp_max = (int32_t)get32(p + 40);
-    info->mp = (int32_t)get32(p + 44);
-    info->mp_max = (int32_t)get32(p + 48);
-    info->level = (int32_t)get32(p + 52);
-    info->gold = (int32_t)get32(p + 56);
-    info->play_seconds = get32(p + 60);
-    info->neighbour_origin = info->neighbour_map = -1;
-    if (size >= QUICK_INFO_SIZE) {
-        info->neighbour_known = !(p[67] & 2);
-        info->made_up = (p[67] & 2) != 0;
-        if (p[66] != 0xFF && !info->made_up) {
-            info->neighbour_origin = p[66];
-            info->neighbour_map = p[64] | p[65] << 8;
-            info->neighbour_set_up = p[67] & 1;
-        }
-    }
-}
-
 /* Checks a header: NULL, or why the file is not one this program reads */
 static const char *check_header(const uint8_t *h, uint32_t *image_size, uint32_t *info_size) {
     if (memcmp(h, QUICK_MAGIC, 8) != 0) {
-        return "it is not a quick save";
+        return OWN_WORD("it is not a quick save");
     }
     if (get32(h + 8) != QUICK_VERSION || get32(h + 12) != QUICK_HEADER_SIZE) {
-        return "it is a quick save of another version of the format";
+        return OWN_WORD("it is a quick save of another version of the format");
     }
     if (get32(h + 16) != QUICK_IMAGE_MAGIC) {
-        return "its save image is of another version of the game";
+        return OWN_WORD("its save image is of another version of the game");
     }
     *image_size = get32(h + 20);
     *info_size = get32(h + 24);
     if (*image_size < 0x100 || *image_size > QUICK_IMAGE_MAX || *info_size < QUICK_INFO_SIZE_MIN || *info_size > 0x10000) {
-        return "the file is damaged";
+        return OWN_WORD("the file is damaged");
     }
     return NULL;
 }
@@ -270,22 +231,22 @@ static uint8_t *read_file(const char *path, size_t *size, PortQuickInfo *info, c
 
     *why = NULL;
     if (file == NULL) {
-        *why = "there is no such quick save";
+        *why = OWN_WORD("there is no such quick save");
         return NULL;
     }
     if (fread(header, sizeof(header), 1, file) != 1) {
-        *why = "it is not a quick save";
+        *why = OWN_WORD("it is not a quick save");
     } else {
         *why = check_header(header, &image_size, &info_size);
     }
     if (*why == NULL) {
         body = malloc((size_t)info_size + image_size);
         if (body == NULL) {
-            *why = "out of memory";
+            *why = OWN_WORD("out of memory");
         } else if (fread(body, 1, (size_t)info_size + image_size, file) != (size_t)info_size + image_size) {
-            *why = "the file is cut short";
+            *why = OWN_WORD("the file is cut short");
         } else if (hash_bytes(0xCBF29CE484222325ull, body, (size_t)info_size + image_size) != get64(header + 32)) {
-            *why = "the file is damaged (its hash does not match)";
+            *why = OWN_WORD("the file is damaged (its hash does not match)");
         }
     }
     fclose(file);
@@ -293,11 +254,11 @@ static uint8_t *read_file(const char *path, size_t *size, PortQuickInfo *info, c
         free(body);
         return NULL;
     }
-    unpack_info(body, info_size, info);
+    port_quick_info_unpack(body, info_size, info);
     image = malloc(image_size);
     if (image == NULL) {
         free(body);
-        *why = "out of memory";
+        *why = OWN_WORD("out of memory");
         return NULL;
     }
     memcpy(image, body + info_size, image_size);
@@ -308,12 +269,17 @@ static uint8_t *read_file(const char *path, size_t *size, PortQuickInfo *info, c
 
 int port_quick_info(int slot, PortQuickInfo *info) {
     char path[1024];
-    uint8_t head[QUICK_HEADER_SIZE + QUICK_INFO_SIZE_MIN]; /* what the overlay lists */
+
+    slot_path(path, sizeof(path), slot, 0);
+    return port_quick_file_info(path, info);
+}
+
+int port_quick_file_info(const char *path, PortQuickInfo *info) {
+    uint8_t head[QUICK_HEADER_SIZE + QUICK_INFO_SIZE_MIN]; /* what the menu lists */
     uint32_t image_size, info_size;
     FILE *file;
     int ok;
 
-    slot_path(path, sizeof(path), slot, 0);
     file = fopen(path, "rb");
     if (file == NULL) {
         return 0;
@@ -321,16 +287,12 @@ int port_quick_info(int slot, PortQuickInfo *info) {
     ok = fread(head, sizeof(head), 1, file) == 1 && check_header(head, &image_size, &info_size) == NULL;
     fclose(file);
     if (ok) {
-        unpack_info(head + QUICK_HEADER_SIZE, QUICK_INFO_SIZE_MIN, info);
+        port_quick_info_unpack(head + QUICK_HEADER_SIZE, QUICK_INFO_SIZE_MIN, info);
     }
     return ok;
 }
 
 /* ---- Requests --------------------------------------------------------------------------------- */
-static const char *verb(int kind) {
-    return kind == PORT_QUICK_SAVE ? "save" : kind == PORT_QUICK_LOAD ? "load" : "teleport";
-}
-
 static void ask(int kind, int slot, const char *path, int patient) {
     char name[1100];
 
@@ -340,7 +302,9 @@ static void ask(int kind, int slot, const char *path, int patient) {
     request.patient = patient;
     request.asked_at = port_vblank_count();
     request_name(name, sizeof(name), &request);
-    set_message("%s %s asked for", kind == PORT_QUICK_SAVE ? "saving" : kind == PORT_QUICK_LOAD ? "loading" : "teleporting",
+    set_message(kind == PORT_QUICK_SAVE   ? OWN_WORD("saving %s asked for")
+                : kind == PORT_QUICK_LOAD ? OWN_WORD("loading %s asked for")
+                                          : OWN_WORD("teleporting %s asked for"),
                 name);
 }
 
@@ -357,6 +321,13 @@ void port_quick_request_save_file(const char *path) {
 
     snprintf(kept, sizeof(kept), "%s", path);
     ask(PORT_QUICK_SAVE, -1, kept, 0);
+}
+
+void port_quick_request_load_file(const char *path) {
+    static char kept[1100];
+
+    snprintf(kept, sizeof(kept), "%s", path);
+    ask(PORT_QUICK_LOAD, -1, kept, 0);
 }
 
 void port_quick_request_teleport(int map, const float position[3], float heading, const char *label, int patient) {
@@ -381,11 +352,18 @@ void port_quick_refuse(const char *why) {
     char name[1100];
 
     request_name(name, sizeof(name), &request);
+    why = port_own_text(why);
     if (request.patient) {
-        set_message("waiting to %s %s: %s", verb(request.kind), name, why);
+        set_message(request.kind == PORT_QUICK_SAVE   ? OWN_WORD("waiting to save %s: %s")
+                    : request.kind == PORT_QUICK_LOAD ? OWN_WORD("waiting to load %s: %s")
+                                                      : OWN_WORD("waiting to teleport %s: %s"),
+                    name, why);
         return;
     }
-    set_message("cannot %s %s now: %s", verb(request.kind), name, why);
+    set_message(request.kind == PORT_QUICK_SAVE   ? OWN_WORD("cannot save %s now: %s")
+                : request.kind == PORT_QUICK_LOAD ? OWN_WORD("cannot load %s now: %s")
+                                                  : OWN_WORD("cannot teleport %s now: %s"),
+                name, why);
     request.kind = PORT_QUICK_NONE;
 }
 
@@ -396,9 +374,10 @@ void port_quick_vblank(void) {
 
     if (request.kind != PORT_QUICK_NONE && !request.patient && vblank - request.asked_at > REQUEST_VBLANKS) {
         port_quick_refuse(request.kind == PORT_QUICK_SAVE
-                              ? "not in play (a menu, the map or a loading screen; quick saves are taken in play)"
-                              : "the game cannot load from here (quick loads are taken in play and on the title "
-                                "screen)");
+                              ? OWN_WORD("not in play (a menu, the map or a loading screen; quick saves are taken "
+                                         "in play)")
+                              : OWN_WORD("the game cannot load from here (quick loads are taken in play and on the "
+                                         "title screen)"));
     }
     if (request.kind == PORT_QUICK_NONE && save_at_next < save_at_count && save_at[save_at_next].vblank <= vblank) {
         ask(PORT_QUICK_SAVE, save_at[save_at_next].slot, save_at[save_at_next].path, 1);
@@ -410,22 +389,65 @@ void port_quick_vblank(void) {
     }
 }
 
+/* The file written whole beside its place, then put in place (the old one is kept if anything fails): 1 when written */
+static int write_quick_file(const char *path, const uint8_t *header, const uint8_t *info, const uint8_t *image,
+                            size_t size) {
+    char temp[1100];
+    FILE *file;
+    int ok;
+
+    snprintf(temp, sizeof(temp), "%s.part", path);
+    file = fopen(temp, "wb");
+    ok = file != NULL;
+    if (ok) {
+        ok = fwrite(header, QUICK_HEADER_SIZE, 1, file) == 1 && fwrite(info, QUICK_INFO_SIZE, 1, file) == 1 &&
+             fwrite(image, 1, size, file) == size;
+        ok = fclose(file) == 0 && ok;
+    }
+    if (ok) {
+        ok = port_replace_file(temp, path);
+    }
+    if (!ok) {
+        remove(temp);
+    }
+    return ok;
+}
+
+/* A slot's save kept in the history too (port/include/port/quick_history.h), with the mods' files. state_out: where
+   the copy of the slot's exact state goes, beside the history's file ("" when it was not written). */
+static void keep_in_history(const uint8_t *header, const uint8_t *info, const uint8_t *image, size_t size,
+                            char *state_out, size_t state_size) {
+    char path[1024];
+
+    state_out[0] = 0;
+    port_quick_history_next_path(path, sizeof(path));
+    state_beside(state_out, state_size, path);
+    remove(state_out); /* (a stale one left by a file removed by hand) */
+    if (!write_quick_file(path, header, info, image, size)) {
+        port_event("quick history: cannot write %s", path);
+        state_out[0] = 0;
+        return;
+    }
+    port_automap_quick_saved(path);
+    port_hands_quick_saved(path);
+    port_quick_history_added();
+}
+
 int port_quick_write(const uint8_t *image, size_t size, const PortQuickInfo *game_info) {
-    char path[1024], temp[1100], name[1100];
+    char path[1024], name[1100], state[1100], history_state[1100];
     uint8_t header[QUICK_HEADER_SIZE];
     uint8_t info[QUICK_INFO_SIZE];
     PortQuickInfo stamped = *game_info;
-    FILE *file;
-    int ok;
+    int slot = request.path == NULL ? request.slot : -1;
 
     request_name(name, sizeof(name), &request);
     request.kind = PORT_QUICK_NONE;
     if (size < 0x100 || size > QUICK_IMAGE_MAX || get32(image) != QUICK_IMAGE_MAGIC) {
-        set_message("cannot save %s: the game's save image is not as expected", name);
+        set_message(OWN_WORD("cannot save %s: the game's save image is not as expected"), name);
         return 0;
     }
     stamped.time = (int64_t)time(NULL);
-    pack_info(info, &stamped);
+    port_quick_info_pack(info, &stamped);
     memset(header, 0, sizeof(header));
     memcpy(header, QUICK_MAGIC, 8);
     put32(header + 8, QUICK_VERSION);
@@ -436,32 +458,28 @@ int port_quick_write(const uint8_t *image, size_t size, const PortQuickInfo *gam
     put64(header + 32, hash_bytes(hash_bytes(0xCBF29CE484222325ull, info, sizeof(info)), image, size));
 
     target_path(path, sizeof(path), &request, 1);
-    snprintf(temp, sizeof(temp), "%s.part", path);
-    file = fopen(temp, "wb");
-    ok = file != NULL;
-    if (ok) {
-        ok = fwrite(header, sizeof(header), 1, file) == 1 && fwrite(info, sizeof(info), 1, file) == 1 &&
-             fwrite(image, 1, size, file) == size;
-        ok = fclose(file) == 0 && ok;
-    }
-    if (ok) {
-        remove(path);
-        ok = rename(temp, path) == 0;
-    }
-    if (!ok) {
-        remove(temp);
-        set_message("cannot write %s", path);
+    state_beside(state, sizeof(state), path);
+    remove(state); /* (none yet is fine) never left older than the image */
+    if (!write_quick_file(path, header, info, image, size)) {
+        set_message(OWN_WORD("cannot write %s"), path);
         return 0;
     }
     port_automap_quick_saved(path); /* the automap mod: the explored maps kept with the save */
+    port_hands_quick_saved(path); /* the hands mod: the hands kept with the save */
     port_weapon_sets_quick_saved(path); /* the weapon sets mod: set 2 kept with the save */
     port_quick_slots_quick_saved(path); /* the quick slots mod: quick slots kept with the save */
     port_bestiary_quick_saved(path); /* the bestiary mod: discovered kills kept with the save */
+    if (slot >= 0) {
+        keep_in_history(header, info, image, size, history_state, sizeof(history_state));
+        /* at the next vblank: the exact state, and its copy in the history */
+        port_state_request_save_file_and_copy(state, history_state);
+    }
+    port_mod_quick_saved(path); /* the mods' plugins: HL_EVENT_SAVE_WRITTEN (port/include/port/mod_api.h) */
     port_event("quick saved to %s: map %02X pos %.2f,%.2f,%.2f heading %.3f look %.3f hp %d mp %d neighbour %02X "
                "(origin %d, %s)", name, stamped.map_tag, stamped.position[0], stamped.position[1], stamped.position[2],
                stamped.rotation[1], stamped.rotation[0], stamped.hp, stamped.mp, stamped.neighbour_map & 0xFFFF,
                stamped.neighbour_origin, stamped.neighbour_set_up ? "set up" : "read");
-    set_message("saved %s: map %02X, level %d, HP %d/%d", name, stamped.map_tag, stamped.level, stamped.hp,
+    set_message(OWN_WORD("saved %s: map %02X, level %d, HP %d/%d"), name, stamped.map_tag, stamped.level, stamped.hp,
                 stamped.hp_max);
     return 1;
 }
@@ -475,16 +493,55 @@ uint8_t *port_quick_read(size_t *size, PortQuickInfo *info) {
     target_path(path, sizeof(path), &request, 0);
     image = read_file(path, size, info, &why);
     if (image == NULL) {
-        set_message("cannot load %s: %s", name, why);
+        set_message(OWN_WORD("cannot load %s: %s"), name, port_own_text(why));
         request.kind = PORT_QUICK_NONE;
         return NULL;
     }
     expected = *info;
     port_automap_quick_loading(path); /* the automap mod: the save's explored maps brought back */
+    port_hands_quick_loading(path); /* the hands mod: the save's hands brought back */
     port_weapon_sets_quick_loading(path); /* the weapon sets mod: the save's set 2 brought back */
     port_quick_slots_quick_loading(path); /* the quick slots mod: the save's quick slots brought back */
     port_bestiary_quick_loading(path); /* the bestiary mod: the save's discovered kills brought back */
+    port_mod_quick_loading(path); /* the mods' plugins: HL_EVENT_SAVE_LOADED */
     return image;
+}
+
+int port_quick_load_exact(void) {
+    char path[1024], state[1100], name[1100];
+    PortQuickInfo info;
+    long long state_time;
+    const char *why;
+    uint8_t *image;
+    size_t size;
+
+    if (request.kind != PORT_QUICK_LOAD) {
+        return 0;
+    }
+    request_name(name, sizeof(name), &request);
+    target_path(path, sizeof(path), &request, 0);
+    state_beside(state, sizeof(state), path);
+    why = port_state_file_usable(state, &state_time);
+    if (why != NULL) {
+        port_event("quick load of %s: no exact state (%s): the game loads its save image", name, why);
+        return 0;
+    }
+    image = read_file(path, &size, &info, &why); /* the quick save must be whole too, and not newer */
+    free(image);
+    if (image == NULL || state_time < info.time) {
+        port_event("quick load of %s: its exact state %s: the game loads its save image", name,
+                   image == NULL ? "has no good quick save beside it" : "is older than the quick save");
+        return 0;
+    }
+    request.kind = PORT_QUICK_NONE;
+    expected = info;
+    /* the mods' files live outside the state, as for an image load (port_quick_read) */
+    port_automap_quick_loading(path); /* the automap mod: the save's explored maps brought back */
+    port_hands_quick_loading(path); /* the hands mod: the save's hands brought back */
+    port_state_request_load_file(state);
+    port_event("quick load of %s: its exact state", name);
+    set_message(OWN_WORD("loaded %s: map %02X, level %d, HP %d/%d"), name, info.map_tag, info.level, info.hp, info.hp_max);
+    return 1;
 }
 
 void port_quick_loaded(int ok) {
@@ -493,11 +550,11 @@ void port_quick_loaded(int ok) {
     request_name(name, sizeof(name), &request);
     request.kind = PORT_QUICK_NONE;
     if (!ok) {
-        set_message("cannot load %s: the game's check of its save image failed", name);
+        set_message(OWN_WORD("cannot load %s: the game's check of its save image failed"), name);
         return;
     }
     port_event("quick load of %s: the game restarts from its save image", name);
-    set_message("loading %s: map %02X, level %d", name, expected.map_tag, expected.level);
+    set_message(OWN_WORD("loading %s: map %02X, level %d"), name, expected.map_tag, expected.level);
 }
 
 void port_quick_teleported(const PortQuickInfo *info) {
@@ -508,7 +565,7 @@ void port_quick_teleported(const PortQuickInfo *info) {
     expected = *info;
     port_event("teleport %s: pos %.2f,%.2f,%.2f heading %.3f: the game restarts on that map", name, info->position[0],
                info->position[1], info->position[2], info->rotation[1]);
-    set_message("teleporting %s", name);
+    set_message(OWN_WORD("teleporting %s"), name);
 }
 
 void port_quick_moved(const float position[3]) {
@@ -530,9 +587,10 @@ void port_quick_placed(const PortQuickInfo *now) {
                now->mp, exact ? " (as saved)" : near ? " (a step from where it was saved)" : " (not where it was saved)");
     port_gs_interp_cut_reset();
     if (near) {
-        set_message("loaded: map %02X, level %d, HP %d/%d", now->map_tag, now->level, now->hp, now->hp_max);
+        set_message(OWN_WORD("loaded: map %02X, level %d, HP %d/%d"), now->map_tag, now->level, now->hp, now->hp_max);
     } else {
-        set_message("loaded, but the player is at map %02X %.1f,%.1f,%.1f, not map %02X %.1f,%.1f,%.1f", now->map_tag,
+        set_message(OWN_WORD("loaded, but the player is at map %02X %.1f,%.1f,%.1f, not map %02X %.1f,%.1f,%.1f"),
+                    now->map_tag,
                     now->position[0], now->position[1], now->position[2], expected.map_tag, expected.position[0],
                     expected.position[1], expected.position[2]);
     }

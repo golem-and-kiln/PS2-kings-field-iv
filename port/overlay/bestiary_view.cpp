@@ -1,7 +1,7 @@
 // Bestiary PC overlay view (port/include/port/bestiary.h):
 // Routes mouse wheel list scrolling and 3D preview zoom events cleanly while the
 // screen itself renders 100% natively in game/bestiary.c.
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #include <cmath>
 
@@ -100,12 +100,12 @@ extern "C" int bestiary_view_event(const void *sdl_event) {
     if (event == nullptr || port_overlay_open() || !screen_state_fresh(&st) || st->fade_alpha <= 0.1f)
         return 0;
 
-    if (event->type == SDL_MOUSEWHEEL && event->wheel.y != 0) {
-        int wx = 0, wy = 0;
+    if (event->type == SDL_EVENT_MOUSE_WHEEL && event->wheel.y != 0) {
+        float wx = 0.0f, wy = 0.0f;
         SDL_GetMouseState(&wx, &wy);
         Frame f = mouse_frame();
-        float mx = f.from_win_x((float)wx);
-        float my = f.from_win_y((float)wy);
+        float mx = f.from_win_x(wx);
+        float my = f.from_win_y(wy);
 
         if (mx >= PORT_BESTIARY_PREVIEW_X0 && mx <= PORT_BESTIARY_PREVIEW_X0 + PORT_BESTIARY_PREVIEW_W &&
             my >= PORT_BESTIARY_PREVIEW_Y0 && my <= PORT_BESTIARY_PREVIEW_Y0 + PORT_BESTIARY_PREVIEW_H) {

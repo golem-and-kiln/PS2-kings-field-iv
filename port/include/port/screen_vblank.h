@@ -7,7 +7,10 @@
    record of the display's vblanks, where a compositor's or a browser's pacing takes them from:
    - Linux: the kernel's (DRM, libdrm: drmWaitVBlank for no vblank more answers at once with the last one's
      time), on the CRTC whose mode is the window's screen's (its size and rate, else its rate alone);
-   - Windows: the desktop compositor's (DwmGetCompositionTimingInfo), which keeps to the main screen's;
+   - Windows: the kernel's (D3DKMTWaitForVerticalBlankEvent, waited for by a thread of its own), on the screen whose
+     current mode is the window's screen's (its size and rate, else its rate alone); else the desktop compositor's
+     (DwmGetCompositionTimingInfo), which keeps to the main screen's and goes stale in exclusive fullscreen;
+   - macOS: the display's own (a CoreVideo display link on the screen showing the window, its refresh's host time);
    - elsewhere, or without libdrm: none.
 
    port/platform/screen_vblank.c. Any thread. */
@@ -23,6 +26,10 @@ extern "C" {
 int port_screen_vblank_open(int width, int height, int refresh_hz);
 /* When that screen's last vblank began (port_wall_seconds): 1 when known */
 int port_screen_vblank_last(double *at_s);
+/* 1 when that screen refreshes in adaptive sync now (Linux: its CRTC's VRR_ENABLED, which a compositor sets for a
+   fullscreen window by its own policy, KDE's "Automatic", whatever the game asked); 0 when not, or not known. Its
+   refreshes then follow the pictures, so they cannot time them. */
+int port_screen_adaptive_sync_on(void);
 
 #ifdef __cplusplus
 }

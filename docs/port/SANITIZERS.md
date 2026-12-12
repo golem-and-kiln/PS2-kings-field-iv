@@ -11,8 +11,9 @@ cmake --preset linux-clang -B out/linux-clang-asan -DKF4_SANITIZE=address,undefi
 cmake --build out/linux-clang-asan
 ```
 
-Known reports, not the port's (docs/port/PC_RENDERER.md): `SoundDriver_Remote`, and the decomp's calls through
-function pointers cast to another type.
+Known reports, not the port's (docs/port/PC_RENDERER.md): the decomp's calls through function pointers cast to
+another type. (`SoundDriver_Remote`'s stack-buffer-underflow, its eight words read whatever the caller passed, is fixed
+since 2026-11-27: sound.h passes eight zeros after every call's own.)
 
 ## ThreadSanitizer
 
@@ -21,7 +22,7 @@ cmake --preset linux-clang -B out/linux-clang-tsan -DKF4_SANITIZE=thread
 cmake --build out/linux-clang-tsan
 TSAN_OPTIONS="suppressions=$PWD/tools/tsan.supp halt_on_error=0 second_deadlock_stack=1 report_signal_unsafe=0 log_path=/tmp/tsan" \
   KF4_DATA_DIR=/tmp/kf4data setarch $(uname -m) -R out/linux-clang-tsan/kf4 --disc <image> --renderer pc --headless \
-  --no-audio --memcard none --input tests/newgame.pad --teleport 1900:9:0 --invincible --frame-rate 240 \
+  --no-audio --saves none --input tests/newgame.pad --teleport 1900:9:0 --invincible --frame-rate 240 \
   --frames 2300 --dump-frames 2299 --dump-dir /tmp/kf4dump --stats
 ```
 
@@ -29,7 +30,7 @@ TSAN_OPTIONS="suppressions=$PWD/tools/tsan.supp halt_on_error=0 second_deadlock_
   "unexpected memory mapping".
 - The pictures between, and so the pump (`kf4-pc-pump`), run only above 60: `--frame-rate 240`. Headless,
   `--frame-rate unlocked` draws almost none; with `KF4_PRESENT_SIM=240` it does, and the presenter's thread
-  (`kf4-between`) runs with its pacing. `KF4_PRESENT_SIM` needs a build with SDL2, and runs at the wall clock's pace.
+  (`kf4-between`) runs with its pacing. `KF4_PRESENT_SIM` needs a build with SDL3, and runs at the wall clock's pace.
 - On lavapipe a run takes about twice as long as with a normal build (the GPU's work, done on the CPU by Mesa, is not
   instrumented).
 - Without a GPU (a VM, WSL): lavapipe, `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`. Two things to know:
@@ -72,5 +73,5 @@ reports. Fixed on the way:
 The fixes change no picture: against main at 000 (with the title and menus), 009:2, 063 and the quick save loaded at
 240 (`KF4_INTERP_DRAW_ALL=1`, Windows, 1x), 118 pictures byte for byte.
 
-Not covered headless: the window and the overlay (`kf4-between` reads `port_overlay_visible` and the mouse indicator's
-time, written by the game's thread), the flash recorder, the sound thread, RADV, a 4x scale.
+Not covered headless: the window and the overlay (`kf4-between` reads `port_overlay_visible`, written by the game's
+thread), the flash recorder, the sound thread, RADV, a 4x scale.

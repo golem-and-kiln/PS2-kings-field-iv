@@ -2,14 +2,16 @@
    shows, read from the game's own state, and the real numbers of the hits dealt and taken.
 
    It only reads: it changes nothing in the game, on or off. Off by default; settings.json's "mods"
-   ("extended_stats" and its parts), --extended-stats, or the overlay's Gameplay page turn it on.
+   ("extended_stats" and its parts), --extended-stats, or the player menu's Interface tab turn it on.
 
    - game/stats.c (built with the game code) reads the game's state into a PortStatsSnapshot and
      watches the hits (port_stats_track, once a vblank, on the game's thread);
    - port/overlay/stats_mod.c keeps the switches and their settings.json keys;
-   - port/overlay/stats_panel.cpp draws the lines it adds to the game's own menus, the panel, the hit
-     log and the target's health bar with Dear ImGui, and the section of the Gameplay page;
-     port/overlay/stats_timers.cpp the ailments and timed effects running, by the minimap. */
+   - port/overlay/stats_panel.cpp draws the lines it adds to the game's own menus, the panel and the hit
+     log with Dear ImGui (its switches are rows of the player menu's Interface tab);
+     port/overlay/stats_timers.cpp the ailments and timed effects running, by the minimap;
+   - game/stats_bar.c draws the health bar of the creature last hit with the game's own HUD pictures, after
+     the HUD (Hud_Draw), where the player chose (PortStatsBarPlace). */
 #ifndef PORT_STATS_H
 #define PORT_STATS_H
 
@@ -18,19 +20,32 @@ extern "C" {
 #endif
 
 /* ---- The switches (port/overlay/stats_mod.c) ------------------------------------------------- */
+/* where the health bar of the creature last hit is ("extended_stats_bar_place") */
+typedef enum {
+    PORT_STATS_BAR_TOP,          /* the top middle */
+    PORT_STATS_BAR_TOP_LEFT,     /* under the HUD */
+    PORT_STATS_BAR_TOP_RIGHT,
+    PORT_STATS_BAR_BOTTOM,       /* the bottom middle */
+    PORT_STATS_BAR_PLACE_COUNT
+} PortStatsBarPlace;
+/* their names in settings.json, by PortStatsBarPlace */
+extern const char *const port_stats_bar_place_names[PORT_STATS_BAR_PLACE_COUNT];
+
 typedef struct {
     int on;            /* the mod as a whole ("extended_stats") */
     int forced;        /* --extended-stats: on for this run whatever settings.json says */
     int menus;         /* its lines in the game's own menus ("extended_stats_menus") */
     int panel;         /* the stats panel, on its key ("extended_stats_panel") */
-    int damage;        /* the hit log and the target's health bar ("extended_stats_damage") */
+    int damage;        /* the hit log ("extended_stats_damage") */
     int durability;    /* the equipment's wear in the panel ("extended_stats_durability") */
     int timers;        /* the ailments and timed effects running, on screen by the minimap
                           ("extended_stats_timers") */
+    int bar;           /* the health bar of the creature last hit ("extended_stats_bar") */
+    PortStatsBarPlace bar_place; /* where it is */
 } PortStatsOptions;
 extern PortStatsOptions port_stats_options;
 
-/* The Gameplay page's switch: on for this run and in settings.json */
+/* The Interface tab's switch: on for this run and in settings.json */
 void port_stats_set_on(int on);
 /* The panel's key (ACTION_STATS_PANEL, F6) shows or hides it */
 void port_stats_toggle_panel(void);
@@ -44,9 +59,8 @@ void port_stats_settings_write(void *mods);
 void port_stats_overlay_update(void);            /* once a vblank, the game's thread: tracks and reads */
 int port_stats_overlay_wants(void);              /* something of it is drawn this vblank (any thread) */
 /* draws it, inside the overlay's ImGui frame; x, y, width, height: the game's picture in the window */
-void port_stats_overlay_draw(int overlay_open, int x, int y, int width, int height);
+void port_stats_overlay_draw(int x, int y, int width, int height);
 void port_stats_overlay_fonts(void);             /* adds its font to the overlay's, once at start */
-void port_stats_overlay_mods(void);              /* its section of the Gameplay page */
 
 /* ---- The game's side (game/stats.c) ---------------------------------------------------------- */
 #define PORT_STATS_NAME 48
@@ -75,13 +89,13 @@ typedef struct {
 } PortStatsSpell;
 
 typedef struct {
-    char text[96];             /* what it does, with the numbers */
+    char text[160];            /* what it does, with the numbers */
     char item[PORT_STATS_NAME]; /* the item (from the game's own names), or "" */
 } PortStatsEffect;
 
 typedef struct {
-    char text[64];
-    char brief[32];            /* the same, short (the timers on screen) */
+    char text[128];
+    char brief[64];            /* the same, short (the timers on screen) */
     int frames;                /* game frames left */
 } PortStatsTimer;
 
@@ -93,7 +107,7 @@ typedef struct {
 #define PORT_STATS_MENU_ITEMS 4    /* Item (use one) */
 #define PORT_STATS_MENU_ARRANGE 5  /* Arrange (everything owned) */
 #define PORT_STATS_MENU_LINES 6
-#define PORT_STATS_MENU_LINE 96
+#define PORT_STATS_MENU_LINE 160
 
 typedef struct {
     int screen;                /* PORT_STATS_MENU_ */

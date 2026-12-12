@@ -8,7 +8,7 @@
 //   scrollable list of owned items and live 9-stat comparison deltas (click: stats, dbl-click: equip).
 // - Description overlay: covers left equip squares on demand; closes automatically on equip/hide.
 // - Bottom footer: unboxed clickable Back & Description words matching native menu typography.
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -788,12 +788,12 @@ extern "C" int equip_ui_view_event(const void *sdl_event) {
         return 0;
     }
 
-    if (event->type == SDL_MOUSEBUTTONUP && event->button.button == SDL_BUTTON_LEFT) {
+    if (event->type == SDL_EVENT_MOUSE_BUTTON_UP && event->button.button == SDL_BUTTON_LEFT) {
         sb_dragging = false;
         return 0;
     }
 
-    if (event->type == SDL_MOUSEMOTION) {
+    if (event->type == SDL_EVENT_MOUSE_MOTION) {
         Frame f = mouse_frame();
         float mx = f.from_win_x((float)event->motion.x);
         float my = f.from_win_y((float)event->motion.y);
@@ -808,12 +808,12 @@ extern "C" int equip_ui_view_event(const void *sdl_event) {
         return 0;
     }
 
-    if (event->type == SDL_MOUSEWHEEL && event->wheel.y != 0) {
-        int wx = 0, wy = 0;
+    if (event->type == SDL_EVENT_MOUSE_WHEEL && event->wheel.y != 0) {
+        float wx = 0.0f, wy = 0.0f;
         SDL_GetMouseState(&wx, &wy);
         Frame f = mouse_frame();
-        float mx = f.from_win_x((float)wx);
-        float my = f.from_win_y((float)wy);
+        float mx = f.from_win_x(wx);
+        float my = f.from_win_y(wy);
         if (st.editing_slot >= 0 && k_edit_panel_rect.contains(mx, my)) {
             int max_s = std::max(0, st.candidate_count - VISIBLE_CANDIDATES);
             int next_s = std::clamp(st.editing_scroll + (event->wheel.y > 0 ? -1 : 1), 0, max_s);
@@ -822,7 +822,7 @@ extern "C" int equip_ui_view_event(const void *sdl_event) {
         return 1;
     }
 
-    if (event->type == SDL_MOUSEBUTTONDOWN) {
+    if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
         Frame f = mouse_frame();
         float mx = f.from_win_x((float)event->button.x);
         float my = f.from_win_y((float)event->button.y);
@@ -898,7 +898,7 @@ extern "C" int equip_ui_view_event(const void *sdl_event) {
                 int vis = (int)((my - k_list_y0) / k_row_h);
                 int idx = st.editing_scroll + vis;
                 if (vis >= 0 && vis < VISIBLE_CANDIDATES && idx >= 0 && idx < st.candidate_count) {
-                    uint64_t now = SDL_GetTicks64();
+                    uint64_t now = SDL_GetTicks();
                     bool is_dbl = (event->button.clicks >= 2) ||
                                   (idx == last_clicked_cand && (now - last_click_ticks) <= DBLCLICK_MS);
                     if (is_dbl) {

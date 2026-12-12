@@ -36,12 +36,51 @@
 #define GSN_LOD_PS2 0
 #define GSN_LOD_SCALE 1
 #define GSN_LOD_FULL 2
-/* Cut-out edges (pcr_set_cutout_aa): shaded once a pixel (GSN_CUTOUT_AA_OFF), or at every sample (GSN_CUTOUT_AA_SSAA) */
-#define GSN_CUTOUT_AA_OFF 0
-#define GSN_CUTOUT_AA_SSAA 1
 /* 2D textured from VRAM at a scale above 1 (pcr_set_2d): read nearest at the PS2's pixels, or bilinear (smooth) */
 #define GSN_2D_PS2 0
 #define GSN_2D_SMOOTH 1
+/* The game's font (pcr_set_font): the disc's, or its English letters drawn again from IPA Mincho four times as fine
+   (port/gs/shared/font_sheet.h; the scene renderer's) */
+#define GSN_FONT_PS2 0
+#define GSN_FONT_SHARP 1
+/* The controller's buttons the menus show (pcr_set_glyphs): the disc's, or drawn again sharper as the PlayStation's,
+   the Xbox controller's letters, or the keys they are bound to (port/gs/shared/button_pictures.h; the scene
+   renderer's) */
+#define GSN_GLYPHS_ORIGINAL 0
+#define GSN_GLYPHS_PLAYSTATION 1
+#define GSN_GLYPHS_XBOX 2
+#define GSN_GLYPHS_KEYBOARD 3
+#define GSN_GLYPH_KEY_CHARS 24
+typedef struct GsnGlyphs {
+    int style; /* GSN_GLYPHS_* */
+    /* with GSN_GLYPHS_KEYBOARD: the name of the key or mouse button cross, circle, square and triangle are bound to
+       (port_controls_binding_label's), "" when none */
+    char keys[4][GSN_GLYPH_KEY_CHARS];
+    /* with GSN_GLYPHS_PLAYSTATION and GSN_GLYPHS_XBOX: the controller's button each is bound to (GSN_PAD_*) */
+    int pads[4];
+} GsnGlyphs;
+/* A face button's controller binding, as its hint shows it: its own button (the default, 0), another face button,
+   a shoulder or trigger, or none (button_pictures.h's PadButton, after its own) */
+#define GSN_PAD_OWN 0
+#define GSN_PAD_SOUTH 1
+#define GSN_PAD_EAST 2
+#define GSN_PAD_WEST 3
+#define GSN_PAD_NORTH 4
+#define GSN_PAD_LEFT_SHOULDER 5
+#define GSN_PAD_RIGHT_SHOULDER 6
+#define GSN_PAD_LEFT_TRIGGER 7
+#define GSN_PAD_RIGHT_TRIGGER 8
+#define GSN_PAD_NONE 9 /* unbound, or bound to a button no hint shows (the d-pad, a stick's press) */
+/* A hint the menus draw from their hints' sheet, and the parts it is drawn in when its button is a key wider than a
+   letter's or would not be round (pcr_hint_parts; port/gs/shared/button_pictures.h's HintSprite and HintPart): screen
+   x from x0 to x1 and y from y0 to y1 (the GS's units) showing the sheet's texels u0 to u1 across, v0 to v1 down */
+typedef struct GsnHintSprite {
+    float x0, x1, y0, y1, u0, u1, v0, v1;
+} GsnHintSprite;
+typedef struct GsnHintPart {
+    float x0, x1, u0, u1, v0, v1;
+} GsnHintPart;
+#define GSN_HINT_PARTS 3
 /* How Z is kept and tested (pcr_set_layer_z): the GS's whole number per pixel, or its fraction kept (tolerant layers) */
 #define GSN_LAYER_Z_PS2 0
 #define GSN_LAYER_Z_TOLERANT 1
@@ -76,6 +115,17 @@ typedef struct {
    picture. Between take and release (once the presenter's command buffer is submitted) the image is not destroyed.
    serial counts the pictures. The renderer keeps the last few pictures (a ring of images): pcr_scanout_take_tag takes
    the newest with that tag (pcr_picture's), or the newest of all when it is no longer there. */
+/* A picture's mouse turn (port/include/port/mouse_lead.h), as the presenter gets it with the picture: the hand its camera
+   was turned to as it was drawn, when (turned_s, port_wall_seconds) and when it is to be shown (shown_s, 0: not known),
+   and the world's projection's scale (sx, sy: GS pixels a unit of x / z and y / z). known 0: a picture with no turn of
+   its own (a game frame's, or one with the mouse not in play). Slice 4b: the late turn is what the hand has moved since. */
+typedef struct {
+    uint32_t known;
+    float sx, sy;
+    double hand_yaw_rad, hand_pitch_rad;
+    double turned_s, shown_s;
+} GsnPictureTurn;
+
 typedef struct {
     uint64_t image;
     uint32_t width, height;
@@ -83,6 +133,14 @@ typedef struct {
     uint64_t tag;
     uint64_t scaled; /* the picture at the window's size (VkImage, GENERAL), 0: none */
     uint32_t scaled_width, scaled_height;
+    GsnPictureTurn turn;
+    /* (the Vulkan presenter's, pcr_present_sharpens) scaled not sharpened yet: the presenter sharpens it by this strength
+       (pcr_present_sharpen.frag) as it draws it into the window, reading it through scaled_view (VkImageView); 0: as it
+       is */
+    float sharpen;
+    uint64_t scaled_view;
+    uint64_t check; /* (KF4_PRESENT_FOLD_CHECK) scaled as the renderer sharpens it (VkImage, GENERAL), to compare; 0: none */
+    uint64_t image_view; /* image's view (VkImageView, UNORM), for the presenter's screen shaders to read */
 } GsnScanout;
 
 /* --frame-rate's pictures between drawn on the GPU (port/platform/frame_interp.c, "On the GPU"). The DMA controller's
@@ -135,6 +193,9 @@ typedef struct {
     uint64_t serial;       /* the frame's: the pictures say which they are of */
     float screen[2][5];    /* the world's projection and the reflection's: sx, sy, cx, cy, cz */
     float move0[12], mid0[12]; /* GsnInterpPicture's move and mid at t 0 (the camera of the frame shown) */
+    float mid1[12];        /* ... mid at t 1: this frame's own camera, the world to its view (the temporal
+                              anti-aliasing's motion for the pictures of the frame itself) */
+    float world_az;        /* the world's projection's az (Z = cz + az / z; screen[0] has the rest) */
     uint32_t kicks;        /* the vertex kicks in the stream: moves has one for each */
     uint32_t runs;         /* the runs (model parts) the moves name */
     uint32_t still;        /* 1: the camera of the frame shown is this frame's, bit for bit (every picture between is
@@ -161,12 +222,17 @@ typedef struct {
                           translation */
     float mid[12];     /* the world to the picture's view: rows of the rotation (and the translation) */
     float t;           /* 0 the frame shown, 1 the frame drawn */
+    float screen[6];   /* the world's projection: sx, sy, cx, cy, cz, az (X = sx x / z + cx, Y = sy y / z + cy,
+                          Z = cz + az / z, from the view mid gives); the temporal anti-aliasing's motion from the
+                          depth (port/gs/pc/pcr_antialias.h) */
     double hand_yaw_rad, hand_pitch_rad; /* the mouse's hand its camera was turned to (port/include/port/mouse_lead.h): a
                           renderer turns it on by what the hand has moved since, as it draws it */
     double shown_s;    /* when the window shows it (port_wall_seconds; 0: not known): the mouse's hand is taken a steady
                           time before it */
     uint32_t leave_out_late; /* 1: the renderer leaves it out when it would be late, and begins it no sooner than it
                           needs (--frame-rate unlocked: port/gs/pc/pcr_late.h) */
+    float phase;       /* when in its vblank it is shown (0: by the vblank's own picture, else by an extra one after
+                          it): the scene renderer's budget (port/gs/pc/pcr_budget.h) */
     uint32_t runs;     /* bits */
     const uint32_t *run_bits; /* (runs + 31) / 32 words: the runs drawn with their model's move */
 } GsnInterpPicture;

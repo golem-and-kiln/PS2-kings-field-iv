@@ -1,17 +1,23 @@
 /* quicksave.c: PC-only. The game's side of quick saves (port/include/port/quicksave.h).
 
    Save: Game_WriteSaveImage (core/game.c) writes the game into save_image as the save screen does
-   before a memory card save (ui/trade.c, after PlayTime_Update); the image goes to a file instead of
-   the card. save_image is put back as it was afterwards.
+   before a save point's save (ui/trade.c, after PlayTime_Update); the image goes to a quick save file
+   instead of a save (game/saves.c). save_image is put back as it was afterwards.
 
-   Load: the image goes into save_image as a memory card load leaves it (save/save_card.c,
-   SaveCard_StepLoad: save_loaded = 1, game_status.bit9 = 1). In play that ends the main loop
+   Load: the image goes into save_image as loading a save leaves it (game/saves.c, as save/save_card.c's
+   SaveCard_StepLoad on the PS2: save_loaded = 1, game_status.bit9 = 1). In play that ends the main loop
    (GameLoop_Run), and main (main.c) then runs GameLoop_ResetSystems, which reads the image back
    (Game_ReadSaveImage), and GameLoop_Run on the saved map (saved_map_tag), which leaves the player
    where the image says: the image holds the position and the rotation (PlayerState 0x00 to 0x20). On
    the title screen, Title_Run returns as the title's own Load does when a save was loaded. Once the
    saved map is set up, GameLoop_Run calls Quick_RestoreNeighbour, which asks the game's background
    load for the neighbouring map that was loaded when the save was taken (the file keeps which).
+
+   The save image does not hold the live world of the maps set up (PortQuickMap): the game makes it
+   again each time it sets a map up, so the enemies killed would come back and the herbs picked grow
+   again. A quick save keeps it, and a load puts it back once the maps are set up (Quick_RestoreNeighbour).
+   A slot's exact state (port_quick_load_exact) holds all of it and more; this is what a load keeps when
+   the state cannot be loaded (another build).
 
    The patched game calls Quick_PollGame once a frame at the end of the main loop, and Quick_PollTitle
    once a frame on the title screens; both return at once when nothing is asked for. */
@@ -21,7 +27,10 @@
 
 #include "common.h"
 #include "core/game.h"
+#include "entity/entity.h"
+#include "item/item.h"
 #include "map/map.h"
+#include "model/model.h"
 #include "map_object/map_object.h"
 #include "player/player.h"
 #include "gfx/screen.h"
@@ -29,12 +38,16 @@
 #include "collision/collision.h"
 #include "script/script.h"
 #include "port/platform.h"
+#include "port/own_text.h"
 #include "port/automap.h"
+#include "port/hands.h"
+#include "port/mod_api.h"
 #include "port/weapon_sets.h"
 #include "port/quick_slots.h"
 #include "port/bestiary.h"
 #include "port/quicksave.h"
 #include "port/teleport.h"
+#include "port/update_offer.h"
 
 #define SAVE_IMAGE_SIZE 0x20000
 #define SAVE_IMAGE_MAGIC 0x15400
@@ -54,6 +67,13 @@ extern ClockTime current_play_time;
 extern MapLoadState map_load_state;
 
 extern void (*map_load_steps[])(void);
+extern Entity entity_pool[][0x80];
+extern int map_spawn_counts[2];
+extern ItemNode *lying_items;
+extern s32 map_fixed_item_counts[2];
+
+ItemNode *MapItem_Unlink(ItemNode *node);
+int MapItem_PlaceFixed(int map, int index);
 
 void Entity_UpdatePool(void);
 void GameLoop_RunSoundLoads(void);
@@ -72,6 +92,8 @@ static PortQuickInfo loaded_info;
 /* a dead end's way in (port_map_way_in): the request the game's load steps read while it loads */
 static MapLoadRequest way_in;
 
+static void restore_world(const PortQuickInfo *info);
+
 /* The neighbouring map. The game keeps the map the player is in in one slot (current_map_slot) and
    the map next to it in the other, and MapLoad_Update (map/map_load.c) streams it in two stages:
    - it asks for a neighbour only when the record the player stands on (PlayerState.map_index) names
@@ -82,8 +104,8 @@ static MapLoadRequest way_in;
      and walked on) when the player stands on a record that needs it (needs_neighbour_map), at the
      joins, finishing the read there and then if it is not done.
    The records between name no map and keep whatever was loaded last, so what is loaded depends on
-   the way the player came, which the save image does not hold: a memory card save is taken at a save
-   point, where it does not matter. A quick save keeps it in its PC block, and a quick load puts it
+   the way the player came, which the save image does not hold: a save is taken at a save point, where
+   it does not matter. A quick save keeps it in its PC block, and a quick load puts it
    back through the same steps.
 
    Which origin led to what the other slot holds or is loading (-1: none), and whether it is set up.
@@ -201,7 +223,7 @@ static void put_on_floor(void) {
         return;
     }
     player_state.position.y = COLLISION_RESULT->point[1];
-    port_quick_moved(&player_state.position.x);
+    port_quick_moved((const float *)&player_state.position);
     port_event("quick load: made up: on the floor at %.1f,%.1f,%.1f (asked %.1f)", player_state.position.x,
                player_state.position.y, player_state.position.z, asked);
 }
@@ -230,19 +252,13 @@ static void run_neighbour_load(int set_up) {
    the neighbouring map the game had, as MapLoad_Update asks for one, and runs the game's load steps to
    where they were: read (resting at step 5), or on through the set-up, as MapLoad_Update does when the
    player stands where the neighbour is needed (without drawing: the screen is black, about to fade
-   in). A memory card load does nothing here. A made-up file's player is put on the floor first. */
-void Quick_RestoreNeighbour(void) {
+   in). Loading a save point's save does nothing here. A made-up file's player is put on the floor first,
+   and once the neighbour is set up the two maps are given their kept live world (restore_world). */
+static void restore_neighbour(void) {
     MapSlot *current = &map_slots[current_map_slot & 1];
     MapLoadRequest *origins = (MapLoadRequest *)current->origins;
     int origin, map, set_up;
 
-    if (!neighbour_due) {
-        return;
-    }
-    neighbour_due = 0;
-    if (loaded_info.made_up) {
-        put_on_floor();
-    }
     if (loaded_info.neighbour_known) {
         origin = loaded_info.neighbour_origin;
         map = loaded_info.neighbour_map;
@@ -280,6 +296,159 @@ void Quick_RestoreNeighbour(void) {
                map_load_state.step == 0 ? "set up" : map_load_state.step == 5 ? "read" : "not read (the drive stayed busy)");
 }
 
+void Quick_RestoreNeighbour(void) {
+    if (!neighbour_due) {
+        return;
+    }
+    neighbour_due = 0;
+    if (loaded_info.made_up) {
+        put_on_floor();
+    }
+    restore_neighbour();
+    restore_world(&loaded_info);
+}
+
+/* ---- The live world of the maps set up ------------------------------------------------------- */
+#define SPAWN_DEAD_BITS (ENTITY_FLAG_NO_RESPAWN | ENTITY_FLAG_100)
+
+/* A spawn's entity as a quick save keeps it: dead, not alive (bit 1) or dying (the dying field); then
+   whether it may come back. One that is dying is kept as dead, its death's flags set as they will be. */
+static u8 spawn_state(const Entity *entity) {
+    u64 flags = entity->flags;
+    u8 state;
+
+    if ((flags & ENTITY_FLAG_LIVE) && (flags & ENTITY_FLAG_DYING_MASK) == 0) {
+        return 0;
+    }
+    if ((flags & ENTITY_FLAG_LIVE) && (flags & ENTITY_FLAG_DYING_MASK) != ENTITY_FLAG_DYING_MASK) {
+        return PORT_QUICK_SPAWN_DEAD | PORT_QUICK_SPAWN_NO_RESPAWN | PORT_QUICK_SPAWN_ROLLED;
+    }
+    state = PORT_QUICK_SPAWN_DEAD;
+    if (flags & ENTITY_FLAG_NO_RESPAWN) {
+        state |= PORT_QUICK_SPAWN_NO_RESPAWN;
+    }
+    if (flags & ENTITY_FLAG_100) {
+        state |= PORT_QUICK_SPAWN_ROLLED;
+    }
+    return state;
+}
+
+/* The fixed items of a map slot lying in it now: a bit per item */
+static u64 fixed_items_lying(int slot) {
+    const ItemNode *node;
+    u64 lying = 0;
+
+    for (node = lying_items; node != NULL; node = node->next) {
+        if ((int)(node->flags & 1) == slot && node->def != NULL && node->index >= 0 &&
+            node->index < PORT_QUICK_FIXED_ITEMS) {
+            lying |= 1ull << node->index;
+        }
+    }
+    return lying;
+}
+
+/* Keeps one set-up map slot's live world */
+static void keep_map(PortQuickMap *map, int slot) {
+    int i;
+
+    memset(map, 0, sizeof(*map));
+    map->tag = map_slots[slot].tag;
+    map->spawn_count = map_spawn_counts[slot];
+    map->item_count = map_fixed_item_counts[slot];
+    map->items_lying = fixed_items_lying(slot);
+    for (i = 0; i < map->spawn_count && i < PORT_QUICK_SPAWNS; i++) {
+        map->spawns[i] = spawn_state(&entity_pool[slot][i]);
+    }
+}
+
+static void keep_world(PortQuickInfo *info) {
+    int slot;
+
+    info->map_count = 0;
+    for (slot = 0; slot < 2; slot++) {
+        if (map_slots[slot].loaded) {
+            keep_map(&info->maps[info->map_count++], slot);
+        }
+    }
+}
+
+/* Puts a kept map's spawns back on the slot's fresh entities: the dead stay dead as they were (they
+   are not alive yet, as every spawn is when a map is set up: Entity_InitFromMapSpawns) */
+static void restore_spawns(const PortQuickMap *map, int slot) {
+    int i;
+
+    for (i = 0; i < map->spawn_count; i++) {
+        Entity *entity = &entity_pool[slot][i];
+
+        if (!(map->spawns[i] & PORT_QUICK_SPAWN_DEAD)) {
+            continue;
+        }
+        entity->flags &= ~(u64)SPAWN_DEAD_BITS;
+        if (map->spawns[i] & PORT_QUICK_SPAWN_NO_RESPAWN) {
+            entity->flags |= ENTITY_FLAG_NO_RESPAWN;
+        }
+        if (map->spawns[i] & PORT_QUICK_SPAWN_ROLLED) {
+            entity->flags |= ENTITY_FLAG_100;
+        }
+    }
+}
+
+/* Puts a kept map's fixed items back as they lay, in place of the roll the set-up made */
+static void restore_items(const PortQuickMap *map, int slot) {
+    ItemNode *node = lying_items;
+    int i;
+
+    while (node != NULL) {
+        if ((int)(node->flags & 1) == slot && node->def != NULL && node->index >= 0 &&
+            node->index < PORT_QUICK_FIXED_ITEMS && !(map->items_lying >> node->index & 1)) {
+            node = MapItem_Unlink(node);
+        } else {
+            node = node->next;
+        }
+    }
+    for (i = 0; i < map->item_count; i++) {
+        if (map->items_lying >> i & 1) {
+            MapItem_PlaceFixed(slot, i); /* (does nothing for one lying already) */
+        }
+    }
+}
+
+static int count_dead(const PortQuickMap *map) {
+    int i, dead = 0;
+
+    for (i = 0; i < map->spawn_count; i++) {
+        dead += (map->spawns[i] & PORT_QUICK_SPAWN_DEAD) != 0;
+    }
+    return dead;
+}
+
+/* A quick load's set-up maps given their kept live world, each that is the map it was kept for */
+static void restore_world(const PortQuickInfo *info) {
+    int slot, i;
+
+    for (slot = 0; slot < 2; slot++) {
+        for (i = 0; i < info->map_count && map_slots[slot].loaded; i++) {
+            const PortQuickMap *map = &info->maps[i];
+
+            if (map->tag != map_slots[slot].tag) {
+                continue;
+            }
+            if (map->spawn_count != map_spawn_counts[slot] || map->item_count != map_fixed_item_counts[slot] ||
+                map->spawn_count > PORT_QUICK_SPAWNS || map->item_count > PORT_QUICK_FIXED_ITEMS) {
+                port_event("quick load: map %02X's kept world does not fit it (%d spawns, %d items kept; %d, %d)",
+                           map->tag, map->spawn_count, map->item_count, map_spawn_counts[slot],
+                           map_fixed_item_counts[slot]);
+                break;
+            }
+            restore_spawns(map, slot);
+            restore_items(map, slot);
+            port_event("quick load: map %02X's enemies and items as they were (%d of %d spawns not alive, %d of %d fixed "
+                       "items lying)", map->tag, count_dead(map), map->spawn_count, __builtin_popcountll(map->items_lying),
+                       map->item_count);
+            break;
+        }
+    }
+}
 
 static void fill_info(PortQuickInfo *info) {
     memset(info, 0, sizeof(*info));
@@ -300,36 +469,37 @@ static void fill_info(PortQuickInfo *info) {
     info->play_seconds = current_play_time.sec + (current_play_time.min + (current_play_time.hour + current_play_time.mday * 99u) * 60u) * 60u;
     info->neighbour_known = 1;
     info->neighbour_origin = neighbour_origin(&info->neighbour_map, &info->neighbour_set_up);
+    keep_world(info);
 }
 
 /* Why the player is not in control now (NULL: he is); the cheats (game/cheats.c) ask too */
 const char *Quick_WhyNotInPlay(void) {
     if (game_status.bit9) {
-        return "the game is leaving play";
+        return OWN_WORD("the game is leaving play");
     }
     if (player_state.death_timer != 0) {
-        return "the player is dying";
+        return OWN_WORD("the player is dying");
     }
     if (!map_slots[current_map_slot & 1].loaded) {
-        return "no map is loaded";
+        return OWN_WORD("no map is loaded");
     }
     if (game_status.player_control == 0 || (game_status.update_hold_flags & 1)) {
-        return "an event has the player's control";
+        return OWN_WORD("an event has the player's control");
     }
     if (game_status.paused || (game_status.bit12 && game_status.bit13)) {
-        return "the game is paused";
+        return OWN_WORD("the game is paused");
     }
     if (Message_IsBoxOpen()) {
-        return "a message is open";
+        return OWN_WORD("a message is open");
     }
     if (screen_fade.step != 0 || map_load_committed != 0) {
-        return "the map is changing";
+        return OWN_WORD("the map is changing");
     }
     if (D_00447000[3] != 0 && fade_frames_left > 0) {
-        return "the screen is fading";
+        return OWN_WORD("the screen is fading");
     }
     if (game_status.bit2 || game_status.bit3 || game_status.bit4 || game_status.save_requested || game_status.bit8) {
-        return "a menu is opening";
+        return OWN_WORD("a menu is opening");
     }
     return NULL;
 }
@@ -338,9 +508,9 @@ const char *Quick_WhyNotInPlay(void) {
    off in play is still running (Script_EventRunning, script/script.c). The image holds what such a script has
    done so far but not the script, so it would load with the rest of it never done: a door it opened that it was
    to close (the Dark Knight's on map 036, which then never shows his text nor sets him on), a lever half thrown.
-   A memory card save is taken at a save point, where no such script runs. */
+   A save point's save is taken there, where no such script runs. */
 static const char *why_not_now(void) {
-    static char text[96];
+    static char text[256];
     const char *why = Quick_WhyNotInPlay();
     int script;
 
@@ -349,7 +519,8 @@ static const char *why_not_now(void) {
     }
     script = Script_EventRunning();
     if (script != 0) {
-        snprintf(text, sizeof(text), "an event is still under way (map script %d: a door, a lever, a trap)", script);
+        snprintf(text, sizeof(text),
+                 port_own_text(OWN_WORD("an event is still under way (map script %d: a door, a lever, a trap)")), script);
         return text;
     }
     return NULL;
@@ -363,7 +534,7 @@ static void quick_save(void) {
 
     if (why != NULL || kept == NULL) {
         free(kept);
-        port_quick_refuse(why != NULL ? why : "out of memory");
+        port_quick_refuse(why != NULL ? why : OWN_WORD("out of memory"));
         return;
     }
     memcpy(kept, save_image, SAVE_IMAGE_SIZE);
@@ -378,7 +549,7 @@ static void quick_save(void) {
     free(kept);
 }
 
-/* Puts a quick save's image where a memory card load puts it: 1 when the game's check passes */
+/* Puts a quick save's image where loading a save puts it: 1 when the game's check passes */
 static int quick_load_image(void) {
     PortQuickInfo info;
     size_t size;
@@ -488,10 +659,11 @@ static void teleport(void) {
     player_state.rotation.y = kept_rotation[1];
     player_state.rotation.z = kept_rotation[2];
     if (!Game_CheckSaveImage()) {
-        port_quick_refuse("the game's check of the image failed");
+        port_quick_refuse(OWN_WORD("the game's check of the image failed"));
         return;
     }
     info.made_up = 1;
+    info.map_count = 0; /* a new map: as it sets up */
     info.neighbour_known = 0;
     info.neighbour_origin = -1;
     info.neighbour_map = -1;
@@ -505,13 +677,17 @@ static void teleport(void) {
 
 void Cheat_Poll(void);
 void Automap_Poll(void);
+void Hands_Poll(void);
 void WeaponSets_Poll(void);
+void QuickSlots_Poll(void);
+void Bestiary_Poll(void);
 
 void Quick_PollGame(void) {
     int wanted = port_quick_wanted();
 
     Cheat_Poll(); /* the debug cheats (game/cheats.c) */
     Automap_Poll(); /* the automap mod (game/automap.c) */
+    Hands_Poll(); /* the hands mod (game/hands.c) */
     WeaponSets_Poll(); /* the weapon sets mod (game/weapon_sets.c) */
     QuickSlots_Poll(); /* the quick slots mod (game/quick_slots.c) */
     Bestiary_Poll(); /* the bestiary mod (game/bestiary.c) */
@@ -520,16 +696,16 @@ void Quick_PollGame(void) {
         quick_save();
     } else if (wanted == PORT_QUICK_TELEPORT) {
         if (game_status.bit9) {
-            port_quick_refuse("the game is leaving play");
+            port_quick_refuse(OWN_WORD("the game is leaving play"));
             return;
         }
         teleport();
     } else if (wanted == PORT_QUICK_LOAD) {
         if (game_status.bit9) {
-            port_quick_refuse("the game is leaving play");
+            port_quick_refuse(OWN_WORD("the game is leaving play"));
             return;
         }
-        if (quick_load_image()) {
+        if (!port_quick_load_exact() && quick_load_image()) {
             leave_for_image();
         }
     }
@@ -539,13 +715,16 @@ int Quick_PollTitle(void) {
     int wanted = port_quick_wanted();
 
     port_automap_title(); /* the automap mod: the next game may be a new one (game/automap.c) */
+    port_hands_title(); /* the hands mod: the same (game/hands.c) */
     port_weapon_sets_title(); /* the weapon sets mod: the same (game/weapon_sets.c) */
     port_quick_slots_title(); /* the quick slots mod: the same (game/quick_slots.c) */
     port_bestiary_title(); /* the bestiary mod: unsaved kills dropped at title */
+    port_mod_title(); /* the mods' plugins: HL_EVENT_TITLE (port/include/port/mod_api.h) */
+    port_update_title(); /* a new release: the offer to update, once (port/overlay/update_badge.cpp) */
     if (wanted == PORT_QUICK_SAVE || wanted == PORT_QUICK_TELEPORT) {
-        port_quick_refuse("no game is being played");
+        port_quick_refuse(OWN_WORD("no game is being played"));
     } else if (wanted == PORT_QUICK_LOAD) {
-        return quick_load_image();
+        return !port_quick_load_exact() && quick_load_image();
     }
     return 0;
 }

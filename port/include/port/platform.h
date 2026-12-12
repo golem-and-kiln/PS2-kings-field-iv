@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "port/widescreen.h"
+
 /* ---- Start-up -------------------------------------------------------------------------------- */
 
 /* Allocates game RAM and resets the scratchpad, register pages and VU0 (port/platform/memory.c). */
@@ -19,16 +21,28 @@ int kf4_game_main(void);
 /* What the command line asked for (port/platform/main_host.c). */
 typedef struct {
     const char *disc;        /* --disc: the disc image (.iso) or the extracted disc's folder */
+    const char *language;    /* --language or the settings' Language: "fr" (NULL or "": the system's, else English) */
+    int language_forced;     /* --language was given: the settings leave it alone */
     const char *input;       /* --input: a pad script (port/sdk/libpad.c) instead of SDL */
     const char *log;         /* --log: the per-frame state log ("-" for stderr) */
     const char *host_dir;    /* --host-dir: where host0: files go (default: the current directory) */
     long long frames;        /* --frames: stop after this many vblanks (0: run on) */
     int fast;                /* --fast: do not hold the game to 59.94 vblanks a second */
+    /* --game-speed: the game's whole clock, this many times the host's (1, the PS2's, by default; 2: a
+       second of the game in half a second of the host, every vblank, timer, animation and control twice
+       as fast; the music and sounds play at their own, normal speed). Ignored with --fast, which holds the
+       game to no clock at all. Live: the player menu's Game speed and KF4_SET_AT change it while the game
+       runs, and the vblank pacing follows it from the next vblank (port/platform/kernel.c). The pictures
+       stay at 1x's rate of the host: those over it are not drawn (port_interp_schedule), so that vsync does not
+       slow the game. */
+    float game_speed;
+    int game_speed_forced;   /* --game-speed: this run's, whatever settings.json says */
     int headless;            /* --headless: no SDL at all, and no window */
     int no_gs;               /* --no-gs: draw nothing (the packets are still read) */
-    /* --renderer: who draws (port/platform/gs.c). PORT_RENDERER_PC, the PC renderer (port/gs/pc/), is the
-       default and the only one a player gets; PORT_RENDERER_GS is paraLLEl-GS, for comparing pictures
-       against (developers only). gs.c sets it to what started. */
+    /* --renderer: who draws (port/platform/gs.c). PORT_RENDERER_SCENE, the scene renderer (port/gs/scene/,
+       under the PC renderer's shell), is the default and the only one a player gets; PORT_RENDERER_PC is the
+       PC renderer it replaces (port/gs/pc/, --renderer pc) and PORT_RENDERER_GS paraLLEl-GS, for comparing
+       pictures against (both developers only). gs.c sets it to what started. */
     int renderer;
     /* --presenter: how the picture reaches the window (port/platform/video.c). PORT_PRESENTER_VULKAN,
        the default, a swapchain on the renderer's own device (port/platform/present_vk.cpp), with the
@@ -44,11 +58,10 @@ typedef struct {
        instead of 640 columns stretched. Off by default; live from the overlay. */
     int native_widescreen;
     int native_widescreen_forced;
-    /* --native-msaa: the renderer draws the 3D with this many samples a pixel (1, the default: none,
-       the PS2's picture; 2, 4 or 8), its edges smoothed. Live from the overlay (but for a change from
-       one count to another, which takes a restart). */
-    int native_msaa;
-    int native_msaa_forced;
+    /* --antialias: the picture's anti-aliasing (PORT_AA_*, port/antialias.h: off, the default without a
+       settings.json, or fxaa). Live from the overlay. */
+    int antialias;
+    int antialias_forced;
     /* --native-lod: the mipmap level the renderer reads a texture at (GSN_LOD_*, gsn.h:
        0 ps2, the GS's own, picked for 640x448; 1 scale, the default, finer by log2 of --native-scale,
        which at 1x is the GS's own; 2 full, level 0 at every distance). Live from the overlay. */
@@ -58,16 +71,28 @@ typedef struct {
        a pixel's footprint (1, off, the default; 2, 4, 8, 16; pcr_set_aniso) */
     int native_aniso;
     int native_aniso_forced;
-    /* --native-cutout-aa: with MSAA, the renderer's cut-outs (netting, foliage, fences, grates: textures
-       see-through in places) shaded at every sample (GSN_CUTOUT_AA_*, gsn.h: 0 off, 1
-       ssaa, the default). Nothing without MSAA. Live from the overlay. */
-    int native_cutout_aa;
-    int native_cutout_aa_forced;
     /* --native-2d: at a --native-scale above 1, the 2D's textures read nearest by the game (the font,
        the HUD, the menus' and title's pictures) read bilinear where magnified (GSN_2D_*,
        gsn.h: 0 ps2, 1 smooth, the default). Nothing at 1x. Live from the overlay. */
     int native_2d;
     int native_2d_forced;
+    /* --font: the game's font (GSN_FONT_*, gsn.h: 0 ps2, the disc's, the default; 1 sharp: its English letters
+       drawn again from IPA Mincho four times as fine, port/gs/shared/font_sheet.h). The scene renderer's. Live
+       from the player menu. */
+    int font;
+    int font_forced;
+    /* --glyphs: the controller's buttons the menus show (GSN_GLYPHS_*, gsn.h: 0 original, the disc's; 1 playstation,
+       drawn again sharper; 2 xbox, the Xbox controller's letters; 3 keyboard, the keys they are bound to;
+       port/gs/shared/button_pictures.h), or PORT_GLYPHS_AUTO (the default): one of 1 to 3 by what the player used
+       last (port_controls_device). The scene renderer's. Live from the player menu. */
+    int glyphs;
+    int glyphs_forced;
+    /* --scene-depth: how the scene renderer keeps the 3D's depth (PORT_SCENE_DEPTH_*, port/scene_depth.h), from the
+       next start: it
+       chooses the depth's format, shaders and pipelines as the renderer opens. Developers' KF4_SCN_DEPTH=gpu and
+       KF4_SCN_SETTLE=0 override it. */
+    int scene_depth;
+    int scene_depth_forced;
     /* --native-layer-z: how the renderer keeps and tests the 3D's Z (GSN_LAYER_Z_*, gsn.h:
        0 ps2, the GS's whole numbers, the layers blended over a surface failing the test in places and
        surfaces meeting in a sawtooth; 1 tolerant, the default: Z's fraction kept and the layers tested
@@ -91,25 +116,35 @@ typedef struct {
                                 are shown in frame mode) */
     int seamless_scroll;     /* the scrolling textures' sprites end on their targets' edges, so the
                                 textures repeat without a seam (port_seamless_scroll(); on by default) */
+    int interlaced_menus;  /* the screens the game draws as fields shown a field at a time, as a TV
+                              shows them, for a CRT (port_whole_fields(); off by default) */
+    int interlaced_menus_forced; /* --interlaced-menus: settings.json does not turn it off */
     int flicker_filter;    /* the game's flicker filter is drawn (port_flicker_filter(): each row half
                                 the row above, for an interlaced TV); off by default, on with
                                 --flicker-filter or --ps2-scanout */
     int flicker_filter_forced;
-    /* The opt-in 16:9 picture (port_widescreen(), port/platform/gs.c): off by default, turned on by
-       --widescreen or settings.json, live from the overlay. */
+    /* The opt-in wide picture (port_widescreen(), port/platform/gs.c): PORT_SHAPE_ (port/include/port/widescreen.h),
+       PORT_SHAPE_4_3 (off) by default; --widescreen[=SHAPE] or settings.json, live from the player menu. */
     int widescreen;
-    int widescreen_forced;   /* --widescreen: on for this run whatever settings.json says */
-    int widescreen_hud_centred; /* the HUD stays in the 4:3 middle instead of the 16:9 corner */
+    int widescreen_forced;   /* --widescreen: this shape for this run whatever settings.json says */
+    int widescreen_hud;      /* the HUD's area in the wide picture: PORT_HUD_ (the edges, a middle, centred) */
+    /* --fov: the 3D view's horizontal field, in degrees at 4:3 (64, the game's own, by default; wider
+       sees more at the sides, narrower zooms in). The game scales its projection by port_fov_scale(),
+       and widescreen widens it further. Live from the settings. */
+    int fov;
+    int fov_forced;
     /* The opt-in higher frame rates (port_frame_interp(), port/platform/frame_interp.c): 30 (the
        PS2's: a picture every second vblank in play) by default; 60, 120, 144, 240 (pictures a second)
        or PORT_FRAME_RATE_MONITOR (the window's screen's refresh) with --frame-rate or settings.json,
        live from the overlay. PORT_FRAME_RATE_UNLOCKED: as many as the renderer has time for, each shown at
-       the time it shows (port/platform/frame_interp.c), no more than frame_rate_cap a second (0: no cap). */
-#define PORT_FRAME_RATE_MONITOR 1000
-#define PORT_FRAME_RATE_UNLOCKED 1001
+       the time it shows (port/platform/frame_interp.c), no more than frame_rate_cap a second (0: no cap).
+       A fixed rate has no top: any from 30 up to the two names' values, which are far above any rate. */
+#define PORT_FRAME_RATE_MONITOR 1000000
+#define PORT_FRAME_RATE_UNLOCKED 1000001
+/* the most pictures a vblank the schedule holds (port_interp_schedule, gs.c's room): ~7,670 a second, no cap in practice */
+#define PORT_INTERP_MOST_A_VBLANK 128
     int frame_rate;
-    int frame_rate_cap;
-    int frame_rate_cap_forced; /* --frame-rate-cap: this run's, whatever settings.json says */
+    int frame_rate_cap; /* --frame-rate-cap (developers', test runs): unlocked no faster than this; 0, none, otherwise */
     /* --tearing or settings.json: unlocked's swapchain immediate (tearing, the least latency; a VRR screen's), not
        mailbox (port/platform/present_vk.cpp) */
     int tearing;
@@ -123,6 +158,9 @@ typedef struct {
        WxH: dumps write the picture as a window of that size shows it */
     int present_scaling;
     float present_sharpen;
+    /* --screen-shader: the CRT shader this run draws with (port_video_screen_shader), whatever settings.json says
+       (-1: the settings') */
+    int screen_shader;
     int dump_present_width, dump_present_height;
     int frame_rate_forced;   /* --frame-rate: this run's, whatever settings.json says */
     /* --draw-distance (port_draw_distance(), port/include/port/host.h): how much further the game
@@ -136,38 +174,61 @@ typedef struct {
        settings.json, live from the overlay. */
     int myus_necklace;       /* the effect of Myu's Necklace, always (port_myus_necklace()) */
     int myus_necklace_forced; /* --myus-necklace: on for this run whatever settings.json says */
-    int separate_run;        /* running on a key of its own, not the action button (port_controls_run_held()) */
-    int separate_run_forced; /* --separate-run: on for this run whatever settings.json says */
     int no_hit_jolt;         /* a hard hit does not throw the view down (port_no_hit_jolt()) */
     int no_hit_jolt_forced;  /* --no-hit-jolt: on for this run whatever settings.json says */
     int mouse_mode;          /* camera mouse look + classic M+KB controls (port_controls_mouse_mode()) */
     int mouse_mode_forced;   /* --mouse-mode / --no-mouse-mode */
-    float run_speed;         /* movement/run speed multiplier (1.0f by default; port_run_speed()) */
+    float run_speed;         /* movement/run speed multiplier (1.25f by default; port_run_speed()) */
     int run_speed_forced;    /* --run-speed */
-    float fov;               /* 16:9 horizontal FOV in degrees (80.0f = PS2 default, 70.0f..120.0f) */
-    int fov_forced;          /* --fov */
     int responsive_movement; /* normalized movement acceleration/deceleration (on by default) */
     int responsive_movement_forced; /* --responsive-movement / --no-responsive-movement */
     int half_lava_damage;    /* lava ground deals 5 HP/frame instead of 10 (on by default) */
     int half_lava_damage_forced; /* --half-lava-damage / --no-half-lava-damage */
     int graceful_durability; /* no stat loss until 50% durability, then 2x rate down to 0% (on by default) */
     int graceful_durability_forced; /* --graceful-durability / --no-graceful-durability */
+    /* --door-speed: doors run their opening and closing animation this many times a game frame, 1 (the
+       PS2's) to 8 (port_door_speed()); settings.json's mods.door_speed, live from the player menu */
+    int door_speed;
+    int door_speed_forced; /* --door-speed: this run's, whatever settings.json says */
+    /* the gold an enemy drops when the player kills it goes into his purse at once, with the pickup's notice
+       (port_auto_loot_gold()); settings.json's mods.auto_loot_gold, off by default */
+    int auto_loot_gold;
+    int auto_loot_gold_forced; /* --auto-loot-gold: on for this run whatever settings.json says */
+    /* the shops' and the smith's lists show " (E)" after what is equipped (port_equipped_mark()); settings.json's
+       mods.equipped_mark, off by default (no command-line switch) */
+    int equipped_mark;
+    /* the menu's Item line lists categories first (port_item_categories()); settings.json's mods.item_categories,
+       off by default (no command-line switch) */
+    int item_categories;
+    /* notices say what changed (port_detailed_notices()); settings.json's mods.detailed_notices, off by default (no
+       command-line switch) */
+    int detailed_notices;
+    /* the smith restores and upgrades at once (port_instant_smith()); settings.json's mods.instant_smith, off by default */
+    int instant_smith;
+    /* the smith's Receive lists every item he holds, with the time left (port_smith_jobs()); mods.smith_jobs, off by default */
+    int smith_jobs;
+    /* how much faster an enemy's attack turns at you before it strikes (port_attack_tracking_scale()): in hundredths,
+       100 the PS2's, or PORT_ATTACK_TRACKING_AUTO; settings.json's mods.attack_tracking, 100 by default */
+    int attack_tracking;
+    /* the percent of the PS2's room to sidestep an enemy's attack that its turning leaves while it winds up, 0 to
+       100 (game/attack_tracking.h, port/sidestep_room.h); settings.json's mods.sidestep_room, 100 (the PS2's) by
+       default */
+    int sidestep_room;
     /* The frame-rate counter in the picture's top right corner (port_video_counter_draw): off by
-       default, turned on by --show-fps or settings.json, F3 or the overlay's Interface page */
+       default, turned on by --show-fps or settings.json, F3 or the player menu's Display tab */
     int show_fps;
     int show_fps_forced;     /* --show-fps: on for this run whatever settings.json says */
     int debug_f8;            /* in-game "Enable Debug F8" option (port_debug_f8()): off by default, saved */
-    int invincible;          /* --invincible, or the Developer page: no HP lost (port_invincible()); never saved */
+    /* --invincible, or the player menu's Cheats tab: no HP lost (port_invincible()); never saved */
+    int invincible;
     /* --flash-recorder (port/platform/present_vk.cpp, docs/port/README.md "Debugging"): the Vulkan presenter
        keeps the last flash_seconds of presented pictures in a ring on the GPU, each flash_height rows high
-       (its width the picture's shape), for the flash recorder's key (F8); 0 seconds: off. Live from the
-       overlay's Developer page; never saved */
+       (its width the picture's shape), for the flash recorder's key (F8); 0 seconds: off. Never saved */
     float flash_seconds;
     int flash_height;
     /* --native-draw (port_native_draw(), port/include/port/host.h; docs/port/NATIVE_DRAW.md): which kinds
        of the game's draws go to the renderer core instead of VU1 and the GS's packets, PORT_ND_* bits (0,
-       off, by default: the PS2 path, the game byte for byte as without it). Live from the overlay's
-       Developer page. Of the kinds only the switch for the whole path is saved: settings.json's "native_draw",
+       off, by default: the PS2 path, the game byte for byte as without it). Of the kinds only the switch for the whole path is saved: settings.json's "native_draw",
        on (PORT_ND_ACCEPTED, the default) or off. */
     int native_draw;
     int native_draw_forced; /* --native-draw: this run's, whatever settings.json says */
@@ -177,17 +238,21 @@ typedef struct {
     int native_wave_uvs;
     int test_dma_wait;
     /* --sky (port_native_sky(), port/include/port/host.h): how the native sky is drawn, PORT_SKY_*; settings.json
-       display.native_sky, live from the overlay's Developer page */
+       display.native_sky, live from the player menu's Graphics tab */
     int native_sky;
     int native_sky_forced; /* --sky: this run's, whatever settings.json says */
     /* --reflection-clip (port_reflection_clip(), port/include/port/host.h): the mirror image cut at its water, on by
-       default; settings.json display.reflection_clip, live from the overlay's Display page */
+       default; settings.json display.reflection_clip, live from the player menu's Graphics tab */
     int reflection_clip;
     int reflection_clip_forced; /* --reflection-clip: this run's, whatever settings.json says */
+    /* --arachnophobia (port_arachnophobia(), port/include/port/host.h): the spiders drawn without legs, white, smiling
+       and silent; off by default; settings.json display.arachnophobia, live from the player menu's Graphics tab */
+    int arachnophobia;
+    int arachnophobia_forced; /* --arachnophobia: this run's, whatever settings.json says */
     const char *dump_frames; /* --dump-frames: the vblanks whose picture is written, "N,N,..." */
     const char *dump_dir;    /* --dump-dir: where they go (default: the current directory) */
-    const char *controls;    /* --controls: the keyboard and mouse layout, ps2 (default) or verdite */
-    const char *memcard;     /* --memcard: the folder that is the memory card in slot 1, or "none" */
+    const char *saves;       /* --saves: the save folder (port/include/port/save_files.h), or "none" */
+    const char *mods;        /* --mods: the mods folder (port/include/port/mods.h), or "none" */
     const char *record_input; /* --record-input: write the live pad as a pad script */
     int clock_fixed;         /* --clock: the disc drive's clock is fixed (clock_fields), not the host's */
     const char *audio_dump;  /* --audio-dump: write the sound as a WAV file */
@@ -231,6 +296,12 @@ void port_fiber_delete(PortFiber *fiber);
 /* Saves the running fiber in from and runs to. */
 void port_fiber_switch(PortFiber *from, PortFiber *to);
 
+#ifdef __APPLE__
+/* macOS: gives Granite and SDL the one Vulkan library to load (port/platform/vulkan_library_macos.c); main calls
+   it before either loads Vulkan */
+void port_vulkan_choose_library(void);
+#endif
+
 /* ---- The EE's integer division (port/platform/int_divide.c) --------------------------------
    INT_MIN / -1 gives INT_MIN and remainder 0, as the EE's DIV does, where x86's IDIV traps; a division
    by zero says where it was before the program ends (the PS2 stops there too: ee-gcc's break 7). */
@@ -246,9 +317,19 @@ void port_int_divide_init(void);
    +-inf or a NaN).
    Host code on the game's fibers that formats or parses numbers runs in the host's mode: the C
    library's printf and strtod round as MXCSR says (UCRT's do). */
+#if defined(__aarch64__)
+/* arm64 (macOS): the modes are FPCR's. Round toward zero (RMode 3) and FZ, which flushes denormal operands
+   and results alike: MXCSR's FTZ and DAZ together. In that rounding a result is tiny before rounding exactly
+   when it is after, so where x86 and ARM detect tininess differs nowhere here. FPCR keeps no flags (FPSR has
+   them). */
+#define PORT_MXCSR_EE 0x01C00000u /* FPCR: round toward zero, flush to zero */
+#define PORT_MXCSR_HOST 0u        /* FPCR: round to nearest, denormals */
+#define PORT_MXCSR_FLAGS 0u
+#else
 #define PORT_MXCSR_EE 0xFFC0u   /* exceptions masked, round toward zero, FTZ, DAZ */
 #define PORT_MXCSR_HOST 0x1F80u /* exceptions masked, round to nearest */
 #define PORT_MXCSR_FLAGS 0x003Fu
+#endif
 extern int port_fpu_round_nearest; /* --fpu-round nearest */
 /* The MXCSR an EE thread's fiber starts with. */
 uint32_t port_ee_mxcsr(void);
@@ -263,6 +344,18 @@ static inline uint32_t port_host_float_begin(void) {
 }
 static inline void port_host_float_end(uint32_t saved) {
     _mm_setcsr(saved);
+}
+#elif defined(__aarch64__)
+/* the same with FPCR (its modes fit in its low word) */
+static inline uint32_t port_host_float_begin(void) {
+    uint64_t saved;
+
+    __asm__ volatile("mrs %0, fpcr" : "=r"(saved));
+    __asm__ volatile("msr fpcr, %0" : : "r"((uint64_t)PORT_MXCSR_HOST));
+    return (uint32_t)saved;
+}
+static inline void port_host_float_end(uint32_t saved) {
+    __asm__ volatile("msr fpcr, %0" : : "r"((uint64_t)saved));
 }
 #else
 static inline uint32_t port_host_float_begin(void) {
@@ -284,6 +377,20 @@ int port_kernel_run(int (*game_main)(void));
 /* The current EE time in bus cycles, and the vblanks so far. */
 uint64_t port_ee_cycles(void);
 uint64_t port_vblank_count(void);
+/* The host's seconds a vblank takes at the game's speed: 1001/60000 with --game-speed 1, half at 2. The
+   pictures between and the screen's refreshes are timed in these (port/platform/video.c). */
+double port_vblank_wall_seconds(void);
+/* The game's side (game/frame_interp.c, at its hook in the patched GameLoop_DrawFrame) marks whether
+   the play simulates now: played when the play has the player in control (Quick_WhyNotInPlay), stopped
+   while it does not - the game's own pause, an open message, a menu opening, the map or screen fading.
+   port_game_speed runs the clock fast only while that mark is recent; no mark at all means the game is
+   not drawing frames at all (its thread is held, or a movie's loop runs) and keeps the PS2's 1x.
+   The mark is written on the game's thread only; a read a vblank behind costs one vblank of speed. */
+void port_clock_played(void);
+void port_clock_stopped(void);
+/* --game-speed, 1 when unset (port_options.game_speed; at least 0.01); 1 while the game does not
+   simulate, whatever the mark says (port/platform/video.c) */
+double port_game_speed(void);
 /* Waits for the next vblank start (the EE's VSync): other threads run meanwhile. */
 void port_vsync(void);
 /* Lets time pass for a call the game polls in a loop (cycles of EE time). */
@@ -367,12 +474,23 @@ extern uint64_t port_vu1_check_runs, port_vu1_check_differ;
    Everything but port_gs_init and port_gs_post_vsync runs on the controller's thread. */
 /* port_options.renderer: what draws. PORT_RENDERER_GS (paraLLEl-GS, --renderer gs) is for comparing against only */
 #define PORT_RENDERER_GS 0
-#define PORT_RENDERER_PC 1
+#define PORT_RENDERER_PC 1 /* (the PC renderer, --renderer pc: developers' only) */
+#define PORT_RENDERER_SCENE 2 /* (the scene renderer, the default; the PC renderer's shell) */
 /* port_options.draw_distance: --draw-distance 1, 1.5, 2, 4 or max */
 enum { PORT_DRAW_DISTANCE_1 = 0, PORT_DRAW_DISTANCE_1_5, PORT_DRAW_DISTANCE_2, PORT_DRAW_DISTANCE_4, PORT_DRAW_DISTANCE_MAX,
        PORT_DRAW_DISTANCE_COUNT };
 /* the level a name ("1", "1.5", "2", "4", "max") stands for, -1 for none; and a level's name */
 int port_draw_distance_parse(const char *name);
+/* 1 in a player build (KF4_PLAYER_BUILD): the draw distance is 1x, the PS2's, whatever settings.json says (the
+   longer ones are not ready), and the player menu's others are dimmed; --draw-distance still chooses. 0 in the
+   developers' builds */
+static inline int port_draw_distance_locked(void) {
+#ifdef KF4_PLAYER_BUILD
+    return 1;
+#else
+    return 0;
+#endif
+}
 const char *port_draw_distance_name(int level);
 enum { PORT_PRESENTER_SDL = 0, PORT_PRESENTER_VULKAN = 1 };
 void port_gs_print_stats(void);
@@ -389,19 +507,34 @@ int port_gs_native_scale(void);
    at each present, read by the GS's thread */
 int port_video_picture_height(void);
 /* The renderer's scale across: native_scale, or with --native-widescreen (and widescreen on) the
-   smallest whole number at least 4/3 of it */
+   smallest whole number at least the shape's width over 4:3's times it (port_shape_scale_x) */
 int port_gs_native_scale_x(void);
-/* The renderer's MSAA (port_options.native_msaa), from the next vblank; returns the count the GPU
-   gives (see pcr_set_msaa) */
-int port_gs_set_native_msaa(int samples);
+/* The picture's shape now (port_options.widescreen; Fill's follows the window): any thread. port/platform/gs.c. */
+PortShape port_picture_shape(void);
+/* The window's size in pixels, for Fill (main thread, at each present) */
+void port_widescreen_window_seen(int width, int height);
+/* The picture's anti-aliasing (port_options.antialias: PORT_AA_*), from the next picture */
+void port_gs_set_antialias(int method);
 /* The renderer's mipmap levels (port_options.native_lod), from the next draw */
 void port_gs_set_native_lod(int mode);
 /* The renderer's anisotropic filtering (port_options.native_aniso: 1 off, 2 to 16), from the next draw */
 void port_gs_set_native_aniso(int taps);
-/* The renderer's cut-outs with MSAA (port_options.native_cutout_aa), from the next draw */
-void port_gs_set_native_cutout_aa(int mode);
 /* The renderer's 2D at a larger scale (port_options.native_2d), from the next draw */
 void port_gs_set_native_2d(int mode);
+/* The game's font (port_options.font), from the next vblank */
+void port_gs_set_font(int font);
+/* The controller's buttons the menus show (port_options.glyphs, GSN_GLYPHS_*), from the next vblank */
+void port_gs_set_glyphs(int glyphs);
+/* The bindings of the face buttons changed: the keyboard's and the controllers' buttons drawn again with them (main
+   thread) */
+void port_gs_glyph_keys_changed(void);
+/* The device the player uses changed (port_controls_device): with PORT_GLYPHS_AUTO, its buttons drawn (main thread) */
+void port_gs_glyph_device_changed(void);
+/* port_options.glyphs: the buttons of the device the player uses (not a GSN_GLYPHS_*, never sent to a renderer) */
+#define PORT_GLYPHS_AUTO 4
+/* --glyphs' and settings.json's names: GSN_GLYPHS_* for a name (-1 for none), a name for GSN_GLYPHS_* */
+int port_glyphs_from_name(const char *name);
+const char *port_glyphs_name(int glyphs);
 /* The renderer's Z (port_options.native_layer_z), from the next draw */
 void port_gs_set_native_layer_z(int mode);
 /* --native-draw (port_options.native_draw), from the next frame */
@@ -418,6 +551,9 @@ typedef struct {
     uint32_t width, height;
     uint32_t *rgba; /* width * height pixels, R in the low byte */
 } PortGsFrame;
+/* The main thread, at start, before any other thread (it writes the process's environment): lets the Vulkan loader
+   find the layers built with the game (port/gs/pc/pcr_sync2.h). Before port_gs_init. */
+void port_gs_find_vulkan_layers(void);
 /* Starts the renderer (after port_dmac_start), unless the run draws nothing. */
 void port_gs_init(void);
 /* 1 when there is a renderer. */
@@ -429,6 +565,12 @@ int port_gs_replay_uploads(void);
    the PC renderer draws them (not KF4_PC_BETWEEN=0); the frame (a GsnInterpFrame, handed over: the
    renderer frees it) and each picture (a GsnInterpPicture) of gsn.h */
 int port_gs_interp_gpu(void);
+/* 1 when the renderer's pictures between leave the GS's memory as the game's frame left it (the scene renderer's: drawn
+   into images of their own, docs/plans/scene-slice4-results.md), so that no exact restore is drawn after them */
+int port_gs_between_leaves_memory(void);
+/* 1: the renderer leaves out the pictures between it would not have ready by their time (the scene renderer's slice 5,
+   port/gs/pc/pcr_budget.h): every picture between is asked for, cut by nothing */
+int port_gs_budgets_pictures(void);
 void port_gs_interp_frame(void *frame);
 void port_gs_interp_picture(const void *picture);
 /* A GIF packet by PATH1, 2 or 3, in whole qwords. */
@@ -441,6 +583,8 @@ void port_gs_read_fifo(void *dst, uint32_t qwords);
 void port_gs_post_vsync(void);
 /* Waits until every queued vblank is scanned out (before the program stops). */
 void port_gs_finish(void);
+/* --stats printed now, once (main_host.c): before a run's own exit, while the Vulkan device is whole */
+void port_print_stats(void);
 /* The controller's side: a vblank is queued; scan it out. */
 int port_gs_vsync_pending(void);
 /* The renderer's pipelines made ahead at the start (docs/port/RENDERER.md, "Pipelines made ahead"): 1 while they
@@ -469,9 +613,12 @@ int port_interp_active(void);
 int port_interp_on_gpu(void);
 /* The pictures a second (port_options.frame_rate, the screen's for PORT_FRAME_RATE_MONITOR), and the
    times in vblank (0 to 1) of the pictures shown in it: up to max, their count returned (the
-   vblank's own, at 0, among them when it is shown) */
+   vblank's own, at 0, among them when it is shown; none for a vblank --game-speed leaves without one) */
 int port_frame_rate_hz(void);
 int port_interp_schedule(uint64_t vblank, double *phases, int max);
+/* 1 if the vblank has a picture shown: always at 1x; above it, at 60 and below, the vblanks shown at 1x's rate of
+   the host (its own picture, and the window's present) */
+int port_interp_vblank_due(uint64_t vblank);
 /* (port/platform/gs.c) The pictures between a vblank the renderer leaves out now because it fell behind
    (0: none; the F3 counter's "CUT") */
 int port_interp_cut(void);
@@ -494,9 +641,15 @@ void port_field_frames_reset(int whole);
 uint64_t port_field_frames_replays(void);
 
 /* ---- The window (port/platform/video.c) -------------------------------------------------- */
+/* Before port_gs_init: the window the Vulkan presenter shows (when it is wanted), so that the PC renderer chooses a
+   GPU and a queue that can present to it (port_video_make_surface) */
+void port_video_open_window(void);
 void port_video_init(void);
 /* the SDL_Window (NULL when headless or built without SDL) */
 void *port_video_window(void);
+/* A Vulkan surface (VkSurfaceKHR) for the window opened by port_video_open_window, on the instance (VkInstance):
+   1, or 0 without the window. The caller destroys it. On the DMA controller's thread (the PC renderer's opening). */
+int port_video_make_surface(void *instance, uint64_t *surface);
 /* A picture's tag: the vblank it belongs to, and when in it (phase, 0 to 1: 0 is the vblank's own
    picture; --frame-rate above 60 has more between two vblanks). The window shows each at its time. */
 #define PORT_PICTURE_TAG(vblank, phase) (((uint64_t)(vblank) << 16) | (uint64_t)((phase) * 65536.0) & 0xFFFF)
@@ -522,8 +675,13 @@ int port_video_scaling(void);
    the best scaling (0 x 0: none) */
 void port_gs_present_scale(int width, int height, float sharpen);
 float port_video_sharpen(void);
+/* The screen shader the picture is drawn with: PORT_SCREEN_, port/include/port/screen_shader.h (the settings', or
+   --screen-shader) */
+int port_video_screen_shader(void);
 /* the refresh rate of the window's screen (Hz), 0 when not known (no window) */
 int port_video_refresh_rate(void);
+/* (the game's thread) the game's SDL_Window, NULL with none (headless, or before port_video_init) */
+void *port_video_window(void);
 /* (any thread) the window's screen refreshed at seen_s (port_wall_seconds): its vblank as the system knows it
    (port/include/port/screen_vblank.h), or the KF4_PRESENT_SIM screen's. The screen's refresh clock learns from
    them (port/include/port/refresh_clock.h). */
@@ -540,6 +698,9 @@ double port_video_vblanks_at(double wall_s);
 /* Any thread: the wall time (port_wall_seconds) the window shows a picture handed over in time, by its tag; 0 while
    the vblanks' times are not known */
 double port_video_picture_due_s(uint64_t tag);
+/* Any thread: 1 when each picture is shown as soon as it is drawn, none left out for being late (above 60 pictures a
+   second; KF4_DRAW_WHEN_READY=0: not, each held to a time chosen for it as before): port/platform/video.c */
+int port_video_draw_when_ready(void);
 /* 1 in a --headless run with KF4_PRESENT_SIM (a test of the window's pacing, with nothing drawn) */
 int port_video_simulated(void);
 /* 1 while the window is the Vulkan presenter's, which takes the renderer's picture as an image */
@@ -557,12 +718,11 @@ void port_video_present(void);
 void port_video_show_blank(void);
 /* --stats: how the pictures reached the window */
 void port_video_print_stats(void);
-/* The new pictures presented to the window a second (by the game's thread or the pictures' own), and
-   the game's own frames a second, sampled twice a second; 0 with no window */
+/* The new pictures presented to the window a second (by the game's thread or the pictures' own),
+   sampled twice a second; 0 with no window */
 double port_video_pictures_per_second(void);
-double port_video_frames_per_second(void);
 /* The frame-rate counter (port_options.show_fps), drawn by the presenters over the picture at x, y,
-   width x height in the window's pixels, as squares (fill: as port_controls_draw's PortFillRect);
+   width x height in the window's pixels, as squares (fill: rgba with R in the low byte, alpha in the high);
    port_video_counter_height: how far down from the picture's top margin it reaches (0: not shown) */
 int port_video_counter_shown(void);
 int port_video_counter_height(int height);
@@ -573,9 +733,25 @@ void port_video_counter_draw(void (*fill)(void *context, int x, int y, int width
    The user's own disc, as an ISO 9660 image or as the folder it was extracted to, read by sector
    number as the drive reads it. */
 #define DISC_SECTOR_SIZE 2048u
-void port_disc_open(const char *path);
+/* Opens the disc and chooses the data archive to play from (port/include/port/disc_release.h): the one in
+   `language` ("fr"; NULL or "" for the default), else English, else the disc's first. Stops the program when the
+   path is not King's Field IV's disc. */
+void port_disc_open(const char *path, const char *language);
+/* What port_disc_open found, for the log, the settings and the problem report */
+typedef struct {
+    const char *boot;       /* SYSTEM.CNF's BOOT2 file: "SLES_509.20" ("" when it names none) */
+    const char *serial;     /* the release's product code: "SLES-50920" ("" for one Holyland does not know) */
+    const char *region;     /* "European" ("" likewise) */
+    unsigned languages;     /* the languages its archives hold: bit (1 << DiscLanguage) each */
+    int language;           /* the DiscLanguage played */
+} PortDiscInfo;
+const PortDiscInfo *port_disc_info(void);
+/* The disc and language played, as the redrawn pictures' tables name them (port/gs/shared/button_pictures_data.h and the like, made by
+   tools/make_*_pictures.py): the serial and the language's code, "SLES-50920 de" ("SLUS-20318 en" for the USA disc) */
+const char *port_disc_played(void);
 /* Finds a file by its ISO 9660 path ("\DATA\KF4.DAT;1", any case, the version optional):
-   1 and its first sector and size, or 0. */
+   1 and its first sector and size, or 0. The game's own paths read the chosen archive's files: "\DATA\KF4.DAT"
+   is the archive ("\DATA\KF4_FRA.DAT"), its movies the language's ("\DATA\KF4OP_F.PSS"). */
 int port_disc_find(const char *path, uint32_t *lsn, uint32_t *size);
 /* Finds a member of KF4.DAT by its name ("097.map", any case): 1 and its first sector and size, or 0. */
 int port_disc_find_member(const char *name, uint32_t *lsn, uint32_t *size);
@@ -583,20 +759,20 @@ int port_disc_find_member(const char *name, uint32_t *lsn, uint32_t *size);
 int port_disc_read(uint32_t lsn, uint32_t sectors, void *buffer);
 /* The name of the file a sector belongs to, for the log (NULL: none). */
 const char *port_disc_name_at(uint32_t lsn, uint32_t *first_lsn);
+/* Replaces a member of KF4.DAT ("font.txc", "param/item_nam.prm") with new contents, kept in memory and read
+   at sectors past the disc's end; KF4.DAT's table, read by the game, is changed to point there. The data is
+   copied. 1, or 0 when there is no such member. A second call for the same member replaces the first. */
+int port_disc_replace_member(const char *name, const void *data, uint32_t size);
 
 /* ---- The log --------------------------------------------------------------------------------
    port_log writes one line to the state log (--log), port_event the same with the vblank count,
-   for the things that happen between frames (files opened, movies, the memory card). */
+   for the things that happen between frames (files opened, movies, the saves). */
 void port_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void port_event(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int port_log_enabled(void);
 
 /* The game's state in one line (game/state_log.c), written to the log once a frame. */
 void kf4_game_state(char *line, size_t size);
-
-/* ---- The memory card (port/sdk/libmc.c) ----------------------------------------------------- */
-/* Opens the card folder of --memcard (by default <host-dir>/memcard), making it if it is missing */
-void port_mc_init(void);
 
 /* ---- The pad (port/sdk/libpad.c) ------------------------------------------------------------ */
 void port_pad_init(void);
@@ -608,8 +784,6 @@ void port_pad_poll(void);
 double port_wall_seconds(void);
 /* Sleeps for about the given seconds. */
 void port_sleep(double seconds);
-/* The calling thread's name, as the profiler and debuggers show it (at most 15 characters; Linux only) */
-void port_name_thread(const char *name);
 /* The host's fastest monotonic counter (for --stats), and its ticks a second. */
 uint64_t port_ticks(void);
 double port_ticks_per_second(void);

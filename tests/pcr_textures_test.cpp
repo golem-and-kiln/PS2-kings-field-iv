@@ -1,4 +1,4 @@
-// The PC renderer's textures from their uploads (port/gs/pc/pcr_textures.cpp) against VRAM as gsn_vram.c
+// The PC renderer's textures from their uploads (port/gs/shared/pcr_textures.cpp) against VRAM as gsn_vram.c
 // has it: the same uploads written into a 4 MB VRAM in order, the same draws (random pixels) and copies,
 // and a CLUT buffer loaded from that VRAM as the GS loads it (gsn.cpp's clut_load, clut_read_entries and
 // clut_colours, written again here from gsn_vram.c's functions).
@@ -399,7 +399,7 @@ struct Run {
             return;
         }
         const Placed &p = placed[rng.below(uint32_t(placed.size()))];
-        uint32_t psm = rng.one_in(3) ? GSN_PSMCT32 : p.psm;
+        uint32_t psm = rng.one_in(3) ? uint32_t(GSN_PSMCT32) : p.psm;
         uint32_t w = 1 + rng.below(1u << p.tw), h = 1 + rng.below(1u << p.th);
         pcr::TransferRegs regs{bitbltbuf_of(p.tbp[0], p.tbw[0], psm) >> 32,
                                uint64_t(rng.below(8)) | uint64_t(rng.below(8)) << 16, uint64_t(w) | uint64_t(h) << 32};
@@ -791,6 +791,7 @@ bool pages_of_rules(uint64_t seed) {
                                 GSN_PSMT8H,  GSN_PSMT4HL, GSN_PSMT4HH, GSN_PSMZ32,   GSN_PSMZ24, GSN_PSMZ16,
                                 GSN_PSMZ16S};
     Rng rng{seed * 0x9E3779B97F4A7C15ull + 7};
+    pcr::TextureStore store;
     for (int round = 0; round < 3000; round++) {
         pcr::VramRect r;
         r.psm = formats[rng.below(std::size(formats))];
@@ -808,7 +809,14 @@ bool pages_of_rules(uint64_t seed) {
             }
         }
         std::bitset<512> got = pcr::pages_of(r);
-        if (got != want) {
+        // Alternate colour/depth-like rectangles to exercise both retained mappings. The pixel-address
+        // oracle above covers formats, unaligned bases, zero widths and coordinate/VRAM wrapping.
+        pcr::VramRect other = r;
+        other.bp ^= 0x1000;
+        auto drawn = store.drawn(r);
+        store.drawn(other);
+        auto drawn_again = store.drawn(r);
+        if (got != want || drawn != want || drawn_again != want) {
             printf("pcr_textures_test: pages_of, seed %llu round %d: psm 0x%x bp 0x%x bw %u (%u, %u) %ux%u: %zu pages, "
                    "not %zu\n",
                    (unsigned long long)seed, round, r.psm, r.bp, r.bw, r.x, r.y, r.width_px, r.height_px, got.count(),
@@ -902,6 +910,55 @@ bool signatures_of_uploads() {
         as_empty = as_empty && store.page_signature(p) == empty.page_signature(p);
     }
     return expect_true(as_empty, "forget did not return every page to the empty store's answer, the CLUT buffer included") && ok;
+}
+
+// Reusing the colour/depth address mappings must not reuse their invalidation result. Uploads between
+// identical draws still become drawn surfaces, and CT24 must leave the aliased high-byte texture intact.
+bool cached_draw_invalidation() {
+    Rng rng{29};
+    pcr::TextureStore store;
+    const uint32_t bp = 5 * 32;
+    const pcr::VramRect colour{bp, 1, GSN_PSMCT24, 0, 0, 64, 32};
+    const pcr::VramRect depth{40 * 32, 1, GSN_PSMZ24, 0, 0, 64, 32};
+    pcr::TextureRegs low, high;
+    low.tex0 = tex0_of(bp, 1, GSN_PSMCT24, 6, 5);
+    high.tex0 = tex0_of(bp, 1, GSN_PSMT8H, 6, 5);
+    bool ok = true;
+    // A rectangle covering all 512 pages fills the bounded index array exactly, including on a cache hit.
+    const pcr::VramRect all_pages{0, 16, GSN_PSMCT32, 0, 0, 1024, 1024};
+    ok = expect_true(store.drawn(all_pages).all() && store.drawn(all_pages).all(),
+                     "full-VRAM cached draw did not cover every page") && ok;
+    store.forget();
+    auto bytes = bytes_from(rng, 8192);
+    for (int pass = 0; pass < 4; pass++) {
+        if (pass == 2) {
+            // Evict both mappings, then rebuild them, without changing any pixels.
+            store.drawn({1, 1, GSN_PSMCT32, 0, 0, 0, 0});
+            store.drawn({2, 1, GSN_PSMCT32, 0, 0, 0, 0});
+        }
+        if (pass == 3) {
+            store.forget();
+        }
+        store.upload(upload_regs(bp, 1, GSN_PSMCT32, 64, 32), bytes);
+        ok = expect_true(store.resolve(low, 64, 32).source == TextureSource::FromUploads,
+                         "upload between cached draws did not restore low bits") && ok;
+        const auto before = signatures_of(store);
+        store.drawn(colour);
+        store.drawn(depth);
+        store.drawn(colour);
+        const auto changed = pages_changed(before, signatures_of(store));
+        ok = expect_true(changed[5] && (changed & ~pages_of_list({5, 40})).none(),
+                         "cached draw invalidated the wrong pages") && ok;
+        ok = expect_true(store.resolve(low, 64, 32).source == TextureSource::DrawnSurface,
+                         "cached draw left a stale uploaded texture") && ok;
+        ok = expect_true(store.resolve(high, 64, 32).source == TextureSource::FromUploads,
+                         "cached CT24 draw overwrote the high-byte alias") && ok;
+    }
+    // Unknown formats use the full CT32 word, including the high-byte alias.
+    store.drawn({bp, 1, 0x3f, 0, 0, 64, 32});
+    ok = expect_true(store.resolve(high, 64, 32).source == TextureSource::DrawnSurface,
+                     "unknown draw format did not invalidate the full word") && ok;
+    return ok;
 }
 
 // A stretch's reads: a resolve over two uploaded pages reads exactly those, with their signatures then; an upload
@@ -1115,7 +1172,97 @@ bool kept_answers() {
     return expect_true(kept_since(kept) == 0, "an answer kept from before forget was used") && ok;
 }
 
+// ---- A read-back part drawn over (issue 245) ------------------------------------------------------
+// The effects' area as King's Field IV has it: uploaded whole (the effects' textures sent each frame), a picture copied
+// over all of it (a map change's), then sfx.tmx's textures uploaded into most of it, but not all; then read back
+// whole, as Effect_CaptureTextures reads it. read_back refuses it (part is the draw's); read_back_uploads gives the
+// textures uploaded since the draw as the GS has them, and zeroes where only the draw is.
+bool read_back_part_drawn() {
+    Rng rng{31};
+    pcr::TextureStore store;
+    const uint32_t bp = 0x2E40, bw = 2, psm = GSN_PSMCT32, w = 128, h = 64; // (8 KB pages: 2 wide, 2 high)
+    const uint32_t textures_h = 48;                                         // the textures: the top 48 rows of 64
+    bool ok = true;
+    store.upload(upload_regs(bp, bw, psm, w, h), bytes_from(rng, size_t(w) * h * 4));
+    store.drawn(pcr::VramRect{bp, bw, psm, 0, 0, w, h});
+    std::vector<uint8_t> textures = bytes_from(rng, size_t(w) * textures_h * 4);
+    store.upload(upload_regs(bp, bw, psm, w, textures_h), textures);
+
+    const pcr::TransferRegs whole{bitbltbuf_of(bp, bw, psm) >> 32, 0, uint64_t(w) | uint64_t(h) << 32};
+    std::vector<uint8_t> out;
+    ok = expect_true(!store.read_back(whole, out), "a read-back part drawn over was answered whole") && ok;
+    ok = expect_true(store.read_back_uploads(whole, out), "a read-back part drawn over had no answer from its uploads") && ok;
+    ok = expect_true(out.size() == size_t(w) * h * 4, "the read-back's answer is not the rectangle's size") && ok;
+    if (out.size() != size_t(w) * h * 4) {
+        return false;
+    }
+    // (PSMCT32 read back row by row, as it was uploaded)
+    ok = expect_true(std::equal(textures.begin(), textures.end(), out.begin()),
+                     "the textures uploaded since the draw are not what was read back") && ok;
+    ok = expect_true(std::all_of(out.begin() + textures.size(), out.end(), [](uint8_t b) { return b == 0; }),
+                     "where only the draw is, the read-back is not zeroes") && ok;
+    ok = expect_true(store.counts().read_backs_uploads == 1, "read_back_uploads' answer not counted") && ok;
+
+    // nothing of it the uploads': no answer
+    store.drawn(pcr::VramRect{bp, bw, psm, 0, 0, w, h});
+    return expect_true(!store.read_back_uploads(whole, out) && out.empty(), "a read-back all drawn over was answered") &&
+           ok;
+}
+
 } // namespace
+
+// upload_known answers as upload does: two stores given the same uploads, one by upload and one by upload_known (a
+// block's id always the same bytes, its place sometimes moved), with draws over them and chunks let go (a small cap on
+// the unowned), have the same VRAM and resolve the same textures
+bool known_uploads_same(uint64_t seed) {
+    Rng rng{seed * 7919 + 3};
+    pcr::TextureStoreLimits limits;
+    limits.unowned_chunk_bytes = 64 * 1024; // (chunks let go: upload_known's fallback)
+    pcr::TextureStore plain(limits), known(limits);
+    struct Block {
+        std::vector<uint8_t> bytes;
+        uint32_t w = 0, h = 0, psm = 0;
+    };
+    std::vector<Block> blocks;
+    const uint32_t psms[] = {GSN_PSMCT32, GSN_PSMT8, GSN_PSMT4, GSN_PSMCT16};
+    for (int b = 0; b < 12; b++) {
+        Block k;
+        k.psm = psms[rng.below(4)];
+        k.w = 16u << rng.below(3);
+        k.h = 8u << rng.below(3);
+        k.bytes = bytes_from(rng, k.w * k.h * uint32_t(gsn_psm_bits(k.psm)) / 8);
+        blocks.push_back(std::move(k));
+    }
+    bool ok = true;
+    for (int step = 0; step < 400 && ok; step++) {
+        const uint32_t id = rng.below(uint32_t(blocks.size()));
+        const Block &k = blocks[id];
+        const uint32_t page = 20 + rng.below(6) * 4; // (a few places, overlapping as blocks move between them)
+        const pcr::TransferRegs regs = upload_regs(page * 32, 2, k.psm, k.w, k.h);
+        ok = expect_true(plain.upload(regs, k.bytes) == known.upload_known(regs, k.bytes, id + 1),
+                         "upload_known took an upload upload did not") && ok;
+        if (rng.one_in(9)) {
+            const pcr::VramRect over{(20 + rng.below(24)) * 32, 1, GSN_PSMCT32, 0, 0, 64, 32};
+            plain.drawn(over);
+            known.drawn(over);
+        }
+        pcr::TextureRegs t;
+        t.tex0 = tex0_of(page * 32, 2, k.psm, 4 + rng.below(3), 3 + rng.below(3));
+        const pcr::TextureAnswer a = plain.resolve(t, 0, 0), b = known.resolve(t, 0, 0);
+        ok = expect_true(a.source == b.source, "upload_known resolved another source") && ok;
+        if (a.texture && b.texture) {
+            ok = expect_true(a.texture->rgba == b.texture->rgba && a.texture->indices == b.texture->indices,
+                             "upload_known resolved other texels") && ok;
+        }
+        if (step % 50 == 49) {
+            ok = expect_true(plain.vram_image() == known.vram_image(), "upload_known made another VRAM") && ok;
+        }
+    }
+    const pcr::TextureStoreCounts c = known.counts();
+    ok = expect_true(c.uploads_known == 400 && c.uploads_known_again > 0 && c.uploads_known_again < 400,
+                     "upload_known never made an upload again from its chunk, or never fell back") && ok;
+    return ok;
+}
 
 int main(int argc, char **argv) {
     std::vector<uint64_t> seeds;
@@ -1126,6 +1273,7 @@ int main(int argc, char **argv) {
         seeds = {1, 2, 3, 4, 5, 6};
     }
     bool ok = colour_texels_rules();
+    ok = cached_draw_invalidation() && ok;
     ok = signatures_of_uploads() && ok;
     ok = watched_reads() && ok;
     ok = read_before_write() && ok;
@@ -1133,10 +1281,12 @@ int main(int argc, char **argv) {
     ok = reupload_in_stretch() && ok;
     ok = partly_written_page() && ok;
     ok = kept_answers() && ok;
+    ok = read_back_part_drawn() && ok;
     for (uint64_t seed : seeds) {
         ok = run_seed(seed) && ok;
         ok = vram_round_trip(seed) && ok;
         ok = pages_of_rules(seed) && ok;
+        ok = known_uploads_same(seed) && ok;
     }
     printf("pcr_textures_test: %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;

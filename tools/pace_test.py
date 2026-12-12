@@ -33,7 +33,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAD = os.path.join(ROOT, "tests", "newgame.pad")
 TELEPORT = 1900
 OWNER = ["--native-draw", "on", "--native-scale", "4", "--widescreen", "--native-widescreen",
-         "--native-msaa", "1", "--native-aniso", "16", "--native-cutout-aa", "ssaa", "--present-scaling", "best",
+         "--antialias", "fxaa", "--native-aniso", "16", "--present-scaling", "best",
          "--present-sharpen", "1"]
 
 
@@ -63,7 +63,7 @@ def label_of(spot):
 def owner_data_dir():
     if os.name == "nt":
         return os.path.join(os.environ.get("APPDATA", ""), "holyland")
-    return os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "holyland")
+    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "holyland")
 
 
 def data_folder(keep, name):
@@ -88,7 +88,7 @@ def command(args, folder, map_index, frames, flags):
         where = ["--input", args.input or PAD, "--quick-load", args.quick_load]
     else:
         where = ["--input", PAD, "--teleport", "%d:%s" % (TELEPORT, place_of(map_index)), "--invincible"]
-    return [args.exe, "--disc", args.disc, "--headless", "--no-audio", "--memcard", "none", "--clock",
+    return [args.exe, "--disc", args.disc, "--headless", "--no-audio", "--saves", "none", "--clock",
             "2026-01-01T12:00:00"] + where + ["--frames", str(frames), "--stats", "--dump-frames", str(frames - 1), "--dump-dir", folder, "--frame-rate",
             args.frame_rate or str(args.hz)] + flags + OWNER + args.extra
 

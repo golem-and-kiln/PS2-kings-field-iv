@@ -1,10 +1,20 @@
 /* The PC program's entry: reads the command line, sets up the host side, then runs the game's own
    main.
 
-     kf4 --disc <image.iso or folder> [options]
-       --disc PATH       the user's own disc: an ISO image or the folder it was extracted to
-                         (or KF4_DISC in the environment)
+     kf4 --disc <image.iso, image.chd or folder> [options]
+       --disc PATH       the user's own disc: an ISO or CHD image, or the folder it was extracted to
+                         (or KF4_DISC in the environment; KF4_DISC_CHOSEN, set by a restart
+                         on another disc, beats both)
        --fast            do not hold the game to 59.94 vblanks a second
+       --door-speed N    doors open and close this many times faster than on the PS2: 2 to 8, or 1
+                         for the default speed
+       --game-speed N    the whole game this many times faster than the host (1, the PS2's, by
+                         default; 2: twice as fast, every vblank, timer, animation and control;
+                         the music and sounds keep their own speed)
+                         From 1 to 2; ignored with --fast (which holds the game to no clock)
+                         Only while the game simulates: the menus, the pauses and the cinematics
+                         run at the PS2's 1x whatever this says.
+                         The player menu's Gameplay page changes it in play, 1x to 2x in quarters (F1)
        --frames N        stop after N vblanks
        --input FILE      press the buttons a pad script says (port/sdk/libpad.c) instead of SDL's
        --log FILE        write the game's state each vblank, and what happens between ("-": stderr)
@@ -12,8 +22,9 @@
        --headless        no SDL at all: no window, and the GS draws only for --dump-frames and
                          GS captures (--gs-capture-at, KF4_DEBUG_AT)
        --no-gs           draw nothing (VIF1 and VU1 still run)
-       --renderer NAME   who draws: pc (the default: the PC renderer, port/gs/pc/) or gs
-                         (paraLLEl-GS, the accurate GS, for comparing pictures against; developers only)
+       --renderer NAME   who draws: scene (the default: the scene renderer, port/gs/scene/), pc (the
+                         PC renderer it replaces, port/gs/pc/) or gs (paraLLEl-GS, the accurate GS,
+                         for comparing pictures against); the last two developers' only
        --presenter NAME  how the picture reaches the window: vulkan (the default: a swapchain on
                          the renderer's device, the picture kept on the GPU;
                          port/platform/present_vk.cpp) or sdl (SDL_Renderer); without the renderer,
@@ -25,25 +36,45 @@
                          with --widescreen, the renderer draws the 16:9 picture wider still, with
                          square pixels: 4/3 of --native-scale across, rounded up (2, 3, 4, 6); on in
                          a new settings.json, off without one (headless)
+       --interlaced-menus the menus, title and logos a field at a time, as a TV shows them, for a
+                         CRT (port_whole_fields()); off by default
        --flicker-filter  the game's flicker filter, as on the PS2: each row of the picture blended
                          half with the row above (port_flicker_filter()); off by default
-       --native-msaa N   the renderer draws the 3D with N samples a pixel (1, 2, 4 or 8; 1, none,
-                         by default): its edges smoothed
-       --native-cutout-aa MODE
-                         with --native-msaa, the cut-outs (netting, foliage, fences, grates):
-                         ssaa (the default: shaded at every sample, their edges smoothed) or off
-                         (shaded once a pixel, as the rest of the 3D)
+       --antialias MODE  the picture's anti-aliasing: off (the picture as drawn; the default without
+                         a settings.json), fxaa (FXAA over the picture at the renderer's resolution,
+                         before it is scaled to the window: edges smoothed, the 2D's too), smaa
+                         (SMAA 1x there: edges found by their shape, fine detail softened less) or
+                         smaa_t2x (SMAA T2x: the 3D drawn half a pixel apart in turn and two
+                         pictures resolved, for the shimmer of thin edges in motion)
        --native-2d MODE  at a --native-scale above 1, the 2D's textures (the font, the HUD, the menus'
                          and title's pictures) that the game reads nearest: smooth (the default: read
                          bilinear where they are magnified, so letters have smooth, even edges) or ps2
                          (nearest, at the GS pixel's point: each texel a block, as the PS2 at 1x)
+       --font MODE       the game's font: ps2 (the default: the disc's) or sharp (its English letters,
+                         and the words the menu draws as pictures, drawn again from IPA
+                         Mincho four times as fine, crisp at any resolution)
+       --language CODE   which of the disc's languages to play, where it holds more than one (the
+                         European disc: en, fr, de, it or es; docs/port/DISCS.md). The default is
+                         the settings' Language, else the system's language if the disc has it,
+                         else English
+       --glyphs STYLE    the controller's buttons the menus show: auto (the default: those of what
+                         was used last, the keyboard and mouse or a controller), original (the
+                         disc's), playstation (drawn again sharper), xbox (the Xbox controller's
+                         letters: A for cross, B circle, X square, Y triangle) or keyboard (the keys
+                         they are bound to)
+       --scene-depth MODE the scene renderer's depth, the player menu's Depth: high (the default: the GS's
+                         whole Z at each pixel, the layers over a surface settled by the stencil;
+                         also exact), low (the GPU's own, interpolated; also gpu) or unsettled
+                         (developers': as high, the layers left with the depth they were tested with)
        --native-lod MODE the mipmap level the renderer reads textures at: scale (the default: the
                          GS's level made finer by log2 of --native-scale, the detail of the larger
                          picture; at 1x the PS2's), ps2 (the GS's level, picked for 640x448) or
                          full (level 0, the finest, at every distance)
-       --native-aniso N  anisotropic filtering of mipmapped textures: up to N reads (1, off, the
-                         default; 2, 4, 8 or 16) along a pixel's footprint on the texture, for floors
-                         and walls at a grazing angle (gs_frag.h, sample_texture)
+       --native-aniso N  anisotropic filtering: up to N reads (1, off, the default: the PS2's
+                         levels; 2, 4, 8 or 16) along a pixel's footprint on the texture, for floors
+                         and walls at a grazing angle. On, the scene renderer reads the 3D's bilinear
+                         textures at the GPU's own level, their smaller levels made on the PC
+                         (port/gs/shared/mip_chain.h)
        --native-layer-z MODE
                          how the renderer keeps and tests the 3D's Z: tolerant (the default: Z's
                          fraction kept, straight seams where surfaces meet, and the layers the game
@@ -58,7 +89,7 @@
                          (objects and picked), skinned (or entities), arm, sky, effects, shadows,
                          reflection, water, passes, items, objects, picked, gold. off is
                          the game as without it. The default is on, unless settings.json says "native_draw":
-                         "off". The overlay's Developer page changes the kinds live
+                         "off". A list of kinds is this run's
        --native-wave-uvs ps2|gpu|cpu|late
                          with --native-draw map, the wave UVs of the water records: ps2 (the default: the
                          PS2 path's picture, late, or gpu with the test wait), gpu (the frame's offsets
@@ -74,6 +105,9 @@
                          what is under the water, a zombie's feet in a pond, is not reflected) or off
                          (as the PS2 draws it: the whole scene mirrored, the feet showing above the
                          water). Not the PS2 path's draws (port_reflection_clip())
+       --arachnophobia on|off
+                         each spider drawn as a picture of a puppy, and silent: on, or
+                         off (the default: as on the PS2; game/arachnophobia.h)
        --test-dma-wait   (tests) each frame's packet chain waited for as soon as it is sent: the PS2
                          path then draws the blocks the game changes as the game drew them
        --vu1 NAME        who runs the VU1 programs (0x000, 0x280, 0x5A0, 0x700; 0x276 passes
@@ -88,6 +122,10 @@
                          with a seam where they repeat (port_seamless_scroll())
        --ps2-scanout     turn them all off (and --flicker-filter on)
        --widescreen      the opt-in 16:9 picture: a wider view, the 2D kept at 4:3 (port/platform/gs.c)
+       --widescreen=SHAPE
+                         the same at another shape: off, 16:9, 16:10, 21:9, 32:9, or fill (the window's)
+       --fov N           the 3D view's horizontal field in degrees at 4:3 (64, the game's own, by
+                         default; 30 to 120). Widescreen widens it further; applies at once
        --widescreen-hud-centred
                          the same, with the HUD in the 4:3 middle instead of the 16:9 corner
        --present-scaling sharp|smooth|best
@@ -96,6 +134,9 @@
                          smaller, on linear light; present_scale.frag)
        --present-sharpen X
                          contrast-adaptive sharpening after the scaling, 0 (off) to 1
+       --screen-shader off|scanlines|crt|crt_curved|crt_hyllian|retro
+                         the picture drawn like a CRT shows it (the Vulkan presenter's,
+                         port/platform/present_vk_screen.cpp), whatever settings.json says
        --dump-present WxH
                          --dump-frames writes the picture as a WxH window shows it with the best
                          scaling (and --present-sharpen)
@@ -120,16 +161,20 @@
                          with --draw-distance, the sky keeps the PS2's fog (the default) or has its
                          fog pushed out as well
        --myus-necklace   the opt-in mod: the effect of Myu's Necklace always, worn or not
-       --separate-run    the opt-in mod: run on a key of its own (Run: Left Shift), not the action button
        --no-hit-jolt     the opt-in mod: a hard hit from an enemy does not throw the view down
+       --auto-loot-gold  the opt-in mod: the gold an enemy drops when you kill it is automatically looted
        --extended-stats  the opt-in mod: the extended stats panel and hit log (F6; docs/port/EXTENDED_STATS.md)
        --automap         the opt-in mod: the automap, a map of where you have been (M; docs/port/AUTOMAP.md)
        --automap-cheats  the automap with all its cheats on (the whole map, items, enemies, secrets, hints)
-       --weapon-sets     the opt-in mod: a second weapon and shield, swapped in on R (docs/port/WEAPON_SETS.md)
+       --hands           the opt-in mod: two weapons, two spells and five hotkeys, swapped on keys, with a cross
+                         of cards at the bottom left (port/include/port/hands.h); --weapon-sets is the old name
        --show-fps        the frame-rate counter in the picture's top right corner (F3 shows and hides it)
-       --invincible      debugging: the player loses no HP and does not die (the overlay's Developer page)
+       --invincible      debugging: the player loses no HP and does not die (the player menu's Cheats tab)
+       --cinematic-camera  the trailer's cheat on: V or the pad's mute key flies the camera
+                         (port/include/port/cinematic.h); a pad script's "event cinematic_camera" presses it
+       --enemies-ignore  the trailer's cheat on: enemies never notice the player
        --cheats LIST     debugging: once in play, spells, equipment, items and/or magic (comma-separated,
-                         or all), as the Developer page's buttons do; spells1, spells2 or spells3 for the
+                         or all), as the player menu's Cheats tab does; spells1, spells2 or spells3 for the
                          spells at that level (3 otherwise) (port/include/port/cheats.h)
        --dump-frames N,N write the picture shown at these vblanks as PNGs
        --dump-dir DIR    where --dump-frames writes (the current directory by default)
@@ -138,12 +183,20 @@
                          handing GIF packets to the GS and in vsyncs, and VU1's runs and instructions
        --audio-dump FILE write the sound as a 48 kHz WAV file
        --no-audio        play no sound (it is still made, for --audio-dump)
-       --controls NAME   the keyboard and mouse layout: ps2 (the default) or verdite (mouse look,
-                         port/sdk/controls.c)
-       --memcard DIR     the folder that is the memory card in slot 1 (by default memcard in the
-                         data folder, next to settings.json); "none" leaves the slot empty
+       --saves DIR       the folder the game's saves go in (by default saves in the data folder, next
+                         to settings.json); "none": saving is off
+       --import-card F   copy King's Field IV's saves from a PS2 memory card (PCSX2's or RetroArch's
+                         Mcd001.ps2, or a PCSX2 folder card) into empty saves of the save folder,
+                         and exit; a save is never replaced (no --disc needed). The first-start
+                         setup's Emulator Saves page does the same.
+       --mods DIR        the folder of mods: replacement game files and text, one folder each (by default
+                         mods in the data folder; port/include/port/mods.h); "none": no mods. A run with
+                         --headless or --input has none unless --mods names a folder (or KF4_READ_SETTINGS=1)
        --record-input F  write what the pad and keyboard send as a pad script, to replay with --input
-                         (the sound then follows the game's clock and mouse look is off, so it replays)
+                         with the turns mouse look, the run key and twin-stick give the game (the
+                         sound follows the game's clock); replay from the same start: --clock,
+                         --quick-load and the data folder (KF4_DATA_DIR, KF4_READ_SETTINGS=1);
+                         tools/record_input.py records and replays so (tools/README.md)
        --state-save-at VBLANK[:SLOT|:FILE],...
                          save a state at these vblanks (port/platform/savestate.c)
        --state-load [VBLANK:]SLOT|FILE
@@ -156,7 +209,7 @@
        --teleport [VBLANK:]MAP[:PLACE]
                          once in play (from VBLANK), put the player in that map at its PLACE-th place
                          (0, the map's start, when left out; VBLANK:MAP:PLACE with a vblank), keeping
-                         the game's progress, as the overlay's Developer page does (port/platform/teleport.c)
+                         the game's progress, as the menu's Cheats > Teleport does (port/platform/teleport.c)
        --gs-capture-at VBLANK[:N],...
                          write a GS frame capture of N vblanks (2 when left out) from these vblanks,
                          for kf4-gsreplay (port/debug/gs_capture.c; F9 does the same)
@@ -182,19 +235,36 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "port/antialias.h"
+#include "port/screen_shader.h"
 #include "port/automap.h"
-#include "port/weapon_sets.h"
+#include "port/cinematic.h"
+#include "port/data_dir.h"
+#include "port/hands.h"
 #include "port/audio.h"
 #include "port/controls.h"
 #include "port/debug.h"
 #include "port/host.h"
+#include "port/host_load.h"
+#include "port/disc_fixes.h"
+#include "port/disc_release.h"
 #include "port/platform.h"
+#include "port/play_priority.h"
+#include "port/thread_name.h"
+#include "port/version.h"
+#include "port/mods.h"
+#include "port/mod_api.h"
+#include "port/frame_profiler.h"
 #include "port/profile_run.h"
 #include "port/settings.h"
 #include "port/savestate.h"
+#include "port/scene_depth.h"
 #include "port/quicksave.h"
+#include "port/save_files.h"
+#include "port/card_import.h"
 #include "port/teleport.h"
 #include "port/cheats.h"
+#include "port/crash_note.h"
 #include "port/stats.h"
 
 static int parse_cheats(const char *list);
@@ -222,6 +292,8 @@ static LONG WINAPI crash_report(EXCEPTION_POINTERS *e) {
     crash_where(e->ExceptionRecord->ExceptionAddress, where, sizeof where);
     fprintf(stderr, "[port] crashed: exception 0x%08lx at %p (%s)\n", (unsigned long)e->ExceptionRecord->ExceptionCode,
             e->ExceptionRecord->ExceptionAddress, where);
+    fprintf(stderr, "[port] on thread %lu%s%s\n", (unsigned long)GetCurrentThreadId(),
+            port_crash_note()[0] ? ", which was " : " (no note of what it was doing)", port_crash_note());
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2) {
         fprintf(stderr, "[port] (a %s of %p)\n", e->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
                 (void *)e->ExceptionRecord->ExceptionInformation[1]);
@@ -229,7 +301,7 @@ static LONG WINAPI crash_report(EXCEPTION_POINTERS *e) {
 #if defined(_M_X64) || defined(__x86_64__)
     /* the callers, unwound from each module's .pdata (no symbols here: llvm-addr2line names kf4.exe's) */
     CONTEXT context = *e->ContextRecord;
-    for (int depth = 0; depth < 16 && context.Rip; depth++) {
+    for (int depth = 0; depth < 32 && context.Rip; depth++) {
         DWORD64 base = 0;
         PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &base, NULL);
         if (!function) {
@@ -266,21 +338,25 @@ static FILE *log_file;
 
 static void usage(const char *program) {
     fprintf(stderr,
-            "usage: %s --disc <image.iso|folder> [--fast] [--frames N] [--input FILE] [--log FILE|-]\n"
+            "usage: %s --disc <image.iso|image.chd|folder> [--fast] [--door-speed N] [--game-speed N] [--frames N] [--input FILE] [--log FILE|-]\n"
             "          [--clock YYYY-MM-DDTHH:MM:SS] [--headless] [--no-gs] [--ps2-scanout] [--host-dir DIR]\n"
             "          [--dump-frames N,N,...] [--dump-dir DIR] [--stats]\n"
-            "          [--audio-dump FILE] [--no-audio] [--controls ps2|verdite] [--memcard DIR|none]\n"
+            "          [--audio-dump FILE] [--no-audio] [--saves DIR|none] [--import-card FILE] [--mods DIR|none]\n"
             "          [--record-input FILE] [--state-save-at VBLANK[:SLOT|:FILE],...]\n"
             "          [--state-load [VBLANK:]SLOT|FILE] [--quick-save-at VBLANK[:SLOT|:FILE],...]\n"
-            "          [--quick-load [VBLANK:]SLOT|FILE,...] [--widescreen] [--widescreen-hud-centred]\n"
-            "          [--gs-capture-at VBLANK[:N],...] [--profile-at VBLANK:SECONDS:FILE] [--flash-recorder off|on|SECONDS[,HEIGHT]] [--myus-necklace] [--separate-run] [--no-hit-jolt] [--extended-stats] [--automap] [--automap-cheats] [--weapon-sets] [--show-fps] [--invincible] [--cheats LIST] [--fpu-round zero|nearest]\n"
-            "          [--teleport [VBLANK:]MAP[:PLACE]] [--renderer pc|gs]\n"
+            "          [--quick-load [VBLANK:]SLOT|FILE,...] [--widescreen[=SHAPE]] [--widescreen-hud-centred] [--fov N]\n"
+            "          [--gs-capture-at VBLANK[:N],...] [--profile-at VBLANK:SECONDS:FILE] [--flash-recorder off|on|SECONDS[,HEIGHT]] [--myus-necklace] [--no-hit-jolt] [--auto-loot-gold] [--extended-stats] [--automap] [--automap-cheats] [--hands] [--show-fps] [--invincible] [--cinematic-camera] [--enemies-ignore] [--cheats LIST] [--fpu-round zero|nearest]\n"
+            "          [--teleport [VBLANK:]MAP[:PLACE]] [--renderer scene|pc|gs]\n"
             "          [--presenter vulkan|sdl] [--native-scale auto|1-4] [--native-widescreen] [--no-native-widescreen]\n"
-            "          [--native-msaa 1|2|4|8] [--flicker-filter]\n"
+            "          [--antialias off|fxaa|smaa|smaa_t2x] [--flicker-filter]\n"
+            "          [--screen-shader off|scanlines|crt|crt_curved|crt_hyllian|retro]\n"
             "          [--native-lod scale|ps2|full] [--native-aniso 1|2|4|8|16]\n"
-            "          [--native-cutout-aa ssaa|off] [--native-2d smooth|ps2]\n"
+            "          [--native-2d smooth|ps2] [--font sharp|ps2]\n"
+            "          [--language en|fr|de|it|es|ja]\n"
+            "          [--glyphs auto|original|playstation|xbox|keyboard] [--scene-depth high|low|unsettled]\n"
             "          [--native-layer-z tolerant|ps2]\n"
             "          [--native-wave-uvs ps2|gpu|cpu|late] [--sky modern|ps2] [--reflection-clip on|off]\n"
+            "          [--arachnophobia on|off]\n"
             "          [--test-dma-wait]\n"
             "          [--vu1 hle|interp|check] [--frame-rate 30|60|120|144|240|monitor|unlocked]\n"
             "          [--draw-distance 1|1.5|2|4|max] [--draw-distance-sky ps2|push]\n",
@@ -300,6 +376,7 @@ static void parse_clock(const char *text) {
 }
 
 static const char *gs_capture_at; /* --gs-capture-at (port/debug/gs_capture.c) */
+static const char *import_card;   /* --import-card: a memory card image whose saves are copied in (port/platform/card_import.c) */
 
 /* --flash-recorder off|on|SECONDS[,HEIGHT] */
 static int parse_flash_recorder(const char *value) {
@@ -336,6 +413,16 @@ static void parse_options(int argc, char **argv) {
     int i;
 
     port_options.disc = getenv("KF4_DISC");
+    port_options.door_speed = 1;
+    port_options.equipped_mark = 0; /* (settings.json's, off by default; no command-line switch) */
+    port_options.item_categories = 0; /* (the same) */
+    port_options.detailed_notices = 0; /* (the same) */
+    port_options.instant_smith = 0;
+    port_options.smith_jobs = 0;
+    port_options.attack_tracking = 100; /* (the PS2's) */
+    port_options.sidestep_room = 100; /* (the PS2's) */
+    port_options.fov = 84; /* 4:3 degrees (~100 deg at 16:9) */
+    port_options.game_speed = 1.0f;
     port_options.deinterlace = port_options.progressive = port_options.anti_blur = port_options.adapt_width = 1;
     port_options.whole_frame = 1;
     port_options.seamless_scroll = 1;
@@ -344,23 +431,24 @@ static void parse_options(int argc, char **argv) {
     port_options.flash_seconds = 2; /* the flash recorder (F8): on */
     port_options.flash_height = 540;
     port_options.present_scaling = -1;
+    port_options.screen_shader = -1;
     port_options.present_sharpen = -1;
-    port_options.native_msaa = 1;
+    port_options.antialias = PORT_AA_OFF;
     port_options.native_lod = 1; /* GSN_LOD_SCALE */
     port_options.native_aniso = 1;
-    port_options.native_cutout_aa = 1; /* GSN_CUTOUT_AA_SSAA */
     port_options.native_2d = 1;        /* GSN_2D_SMOOTH */
     port_options.mouse_mode = 1;
     port_options.run_speed = 1.25f;
-    port_options.fov = 100.0f;
     port_options.responsive_movement = 1;
     port_options.half_lava_damage = 1;
     port_options.graceful_durability = 1;
+    port_options.font = 0;             /* GSN_FONT_PS2: the disc's */
+    port_options.glyphs = PORT_GLYPHS_AUTO; /* what the player used last */
     port_options.native_layer_z = 1; /* GSN_LAYER_Z_TOLERANT */
     port_options.native_wave_uvs = PORT_WAVE_UVS_PS2;
     port_options.native_sky = PORT_SKY_MODERN;
     port_options.reflection_clip = 1;
-    port_options.renderer = PORT_RENDERER_PC;
+    port_options.renderer = PORT_RENDERER_SCENE;
     port_options.presenter = PORT_PRESENTER_VULKAN;
     port_options.vu1 = PORT_VU1_HLE; /* the same results as the interpreter, to the bit, in a fifth of the time */
     for (i = 1; i < argc; i++) {
@@ -388,6 +476,10 @@ static void parse_options(int argc, char **argv) {
             port_options.whole_frame = 0;
             port_options.seamless_scroll = 0;
             port_options.flicker_filter = port_options.flicker_filter_forced = 1;
+            continue;
+        }
+        if (strcmp(option, "--interlaced-menus") == 0) {
+            port_options.interlaced_menus = port_options.interlaced_menus_forced = 1;
             continue;
         }
         if (strcmp(option, "--flicker-filter") == 0) {
@@ -419,10 +511,22 @@ static void parse_options(int argc, char **argv) {
             continue;
         }
         if (strcmp(option, "--widescreen") == 0 || strcmp(option, "--widescreen-hud-centred") == 0) {
-            port_options.widescreen = port_options.widescreen_forced = 1;
+            port_options.widescreen = PORT_SHAPE_16_9;
+            port_options.widescreen_forced = 1;
             if (strcmp(option, "--widescreen-hud-centred") == 0) {
-                port_options.widescreen_hud_centred = 1;
+                port_options.widescreen_hud = PORT_HUD_CENTRED;
             }
+            continue;
+        }
+        if (strncmp(option, "--widescreen=", 13) == 0) {
+            int shape = port_shape_from_name(option + 13);
+
+            if (shape < 0) {
+                fprintf(stderr, "--widescreen= wants off, 16:9, 16:10, 21:9, 32:9 or fill, not %s\n", option + 13);
+                exit(2);
+            }
+            port_options.widescreen = shape;
+            port_options.widescreen_forced = 1;
             continue;
         }
         if (strcmp(option, "--native-widescreen") == 0 || strcmp(option, "--no-native-widescreen") == 0) {
@@ -432,6 +536,14 @@ static void parse_options(int argc, char **argv) {
         }
         if (strcmp(option, "--invincible") == 0) {
             port_options.invincible = 1;
+            continue;
+        }
+        if (strcmp(option, "--cinematic-camera") == 0) {
+            port_cinematic_set_enabled(1);
+            continue;
+        }
+        if (strcmp(option, "--enemies-ignore") == 0) {
+            port_enemies_ignore_set(1);
             continue;
         }
         if (strcmp(option, "--test-dma-wait") == 0) {
@@ -445,11 +557,7 @@ static void parse_options(int argc, char **argv) {
         if (port_automap_option(argc, argv, &i)) { /* the automap mod (port/platform/automap.c) */
             continue;
         }
-        if (port_weapon_sets_option(argc, argv, &i)) { /* the weapon sets mod (port/platform/weapon_sets.c) */
-            continue;
-        }
-        if (strcmp(option, "--separate-run") == 0) {
-            port_options.separate_run = port_options.separate_run_forced = 1;
+        if (port_hands_option(argc, argv, &i)) { /* the hands mod (port/platform/hands.c) */
             continue;
         }
         if (strcmp(option, "--no-hit-jolt") == 0) {
@@ -475,6 +583,10 @@ static void parse_options(int argc, char **argv) {
         if (strcmp(option, "--graceful-durability") == 0 || strcmp(option, "--no-graceful-durability") == 0) {
             port_options.graceful_durability = strcmp(option, "--graceful-durability") == 0;
             port_options.graceful_durability_forced = 1;
+            continue;
+        }
+        if (strcmp(option, "--auto-loot-gold") == 0) {
+            port_options.auto_loot_gold = port_options.auto_loot_gold_forced = 1;
             continue;
         }
         if (strcmp(option, "--extended-stats") == 0) { /* the extended stats mod (port/include/port/stats.h) */
@@ -503,16 +615,28 @@ static void parse_options(int argc, char **argv) {
         i++;
         if (strcmp(option, "--disc") == 0) {
             port_options.disc = value;
+        } else if (strcmp(option, "--fov") == 0) {
+            char *end;
+            long fov = strtol(value, &end, 10);
+
+            if (end == value || *end != 0 || fov < 30 || fov > 120) {
+                fprintf(stderr, "--fov wants 30 to 120 degrees, not %s\n", value);
+                exit(2);
+            }
+            port_options.fov = (int)fov;
+            port_options.fov_forced = 1;
         } else if (strcmp(option, "--renderer") == 0) {
             if (strcmp(value, "gs") == 0) {
                 port_options.renderer = PORT_RENDERER_GS;
             } else if (strcmp(value, "pc") == 0) {
                 port_options.renderer = PORT_RENDERER_PC;
+            } else if (strcmp(value, "scene") == 0) {
+                port_options.renderer = PORT_RENDERER_SCENE;
             } else if (strcmp(value, "native") == 0 || strcmp(value, "modern") == 0 || strcmp(value, "fast") == 0) {
-                port_options.renderer = PORT_RENDERER_PC;
-                fprintf(stderr, "[options] --renderer %s: the PC renderer draws now\n", value);
+                port_options.renderer = PORT_RENDERER_SCENE;
+                fprintf(stderr, "[options] --renderer %s: the scene renderer draws now\n", value);
             } else {
-                fprintf(stderr, "--renderer wants pc or gs, not %s\n", value);
+                fprintf(stderr, "--renderer wants scene, pc or gs, not %s\n", value);
                 exit(2);
             }
         } else if (strcmp(option, "--presenter") == 0) {
@@ -541,6 +665,12 @@ static void parse_options(int argc, char **argv) {
                 fprintf(stderr, "--present-scaling wants sharp, smooth or best, not %s\n", value);
                 exit(2);
             }
+        } else if (strcmp(option, "--screen-shader") == 0) {
+            port_options.screen_shader = port_screen_shader_from_name(value);
+            if (port_options.screen_shader < 0) {
+                fprintf(stderr, "--screen-shader wants off, scanlines, crt, crt_curved, crt_hyllian or retro, not %s\n", value);
+                exit(2);
+            }
         } else if (strcmp(option, "--present-sharpen") == 0) {
             port_options.present_sharpen = (float)atof(value);
             if (port_options.present_sharpen < 0 || port_options.present_sharpen > 1) {
@@ -559,19 +689,38 @@ static void parse_options(int argc, char **argv) {
                                       : strcmp(value, "unlocked") == 0 ? PORT_FRAME_RATE_UNLOCKED
                                                                        : atoi(value);
             if (port_options.frame_rate != PORT_FRAME_RATE_MONITOR && port_options.frame_rate != PORT_FRAME_RATE_UNLOCKED &&
-                (port_options.frame_rate < 30 || port_options.frame_rate > 500)) {
-                fprintf(stderr, "--frame-rate wants 30 to 500 (30, 60, 120, 144, 240 ...), monitor or unlocked, not %s\n",
+                (port_options.frame_rate < 30 || port_options.frame_rate >= PORT_FRAME_RATE_MONITOR)) {
+                fprintf(stderr, "--frame-rate wants 30 or more (30, 60, 120, 144, 240 ...), monitor or unlocked, not %s\n",
                         value);
                 exit(2);
             }
             port_options.frame_rate_forced = 1;
-        } else if (strcmp(option, "--frame-rate-cap") == 0) {
-            port_options.frame_rate_cap = atoi(value);
-            if (port_options.frame_rate_cap != 0 && (port_options.frame_rate_cap < 60 || port_options.frame_rate_cap > 1000)) {
-                fprintf(stderr, "--frame-rate-cap wants 60 to 1000, or 0 for none, not %s\n", value);
+        } else if (strcmp(option, "--door-speed") == 0) {
+            char *end;
+            long speed = strtol(value, &end, 10);
+
+            if (end == value || *end != 0 || speed < 1 || speed > 8) {
+                fprintf(stderr, "--door-speed wants 2 to 8, or 1 for the PS2's, not %s\n", value);
                 exit(2);
             }
-            port_options.frame_rate_cap_forced = 1;
+            port_options.door_speed = (int)speed;
+            port_options.door_speed_forced = 1;
+        } else if (strcmp(option, "--game-speed") == 0) {
+            char *end;
+            double speed = strtod(value, &end);
+
+            if (end == value || *end != 0 || !(speed >= PORT_GAME_SPEED_LOW && speed <= PORT_GAME_SPEED_HIGH)) {
+                fprintf(stderr, "--game-speed wants 1 to 2 (1.25: a quarter faster), not %s\n", value);
+                exit(2);
+            }
+            port_options.game_speed = (float)speed;
+            port_options.game_speed_forced = 1;
+        } else if (strcmp(option, "--frame-rate-cap") == 0) {
+            port_options.frame_rate_cap = atoi(value);
+            if (port_options.frame_rate_cap != 0 && (port_options.frame_rate_cap < 60 || port_options.frame_rate_cap >= PORT_FRAME_RATE_MONITOR)) {
+                fprintf(stderr, "--frame-rate-cap wants 60 or more, or 0 for none, not %s\n", value);
+                exit(2);
+            }
         } else if (strcmp(option, "--draw-distance") == 0) {
             port_options.draw_distance = port_draw_distance_parse(value);
             if (port_options.draw_distance < 0) {
@@ -589,14 +738,13 @@ static void parse_options(int argc, char **argv) {
                 exit(2);
             }
             port_options.draw_distance_sky_forced = 1;
-        } else if (strcmp(option, "--native-msaa") == 0) {
-            port_options.native_msaa = atoi(value);
-            if (port_options.native_msaa != 1 && port_options.native_msaa != 2 && port_options.native_msaa != 4 &&
-                port_options.native_msaa != 8) {
-                fprintf(stderr, "--native-msaa wants 1, 2, 4 or 8, not %s\n", value);
+        } else if (strcmp(option, "--antialias") == 0) {
+            port_options.antialias = port_antialias_from_name(value);
+            if (port_options.antialias < 0) {
+                fprintf(stderr, "--antialias wants off, fxaa, smaa or smaa_t2x, not %s\n", value);
                 exit(2);
             }
-            port_options.native_msaa_forced = 1;
+            port_options.antialias_forced = 1;
         } else if (strcmp(option, "--native-lod") == 0) {
             if (strcmp(value, "ps2") == 0) {
                 port_options.native_lod = 0;
@@ -617,16 +765,6 @@ static void parse_options(int argc, char **argv) {
                 exit(2);
             }
             port_options.native_aniso_forced = 1;
-        } else if (strcmp(option, "--native-cutout-aa") == 0) {
-            if (strcmp(value, "off") == 0) {
-                port_options.native_cutout_aa = 0;
-            } else if (strcmp(value, "ssaa") == 0) {
-                port_options.native_cutout_aa = 1;
-            } else {
-                fprintf(stderr, "--native-cutout-aa wants ssaa or off, not %s\n", value);
-                exit(2);
-            }
-            port_options.native_cutout_aa_forced = 1;
         } else if (strcmp(option, "--native-2d") == 0) {
             if (strcmp(value, "ps2") == 0) {
                 port_options.native_2d = 0;
@@ -637,6 +775,39 @@ static void parse_options(int argc, char **argv) {
                 exit(2);
             }
             port_options.native_2d_forced = 1;
+        } else if (strcmp(option, "--font") == 0) {
+            if (strcmp(value, "ps2") == 0) {
+                port_options.font = 0;
+            } else if (strcmp(value, "sharp") == 0) {
+                port_options.font = 1;
+            } else {
+                fprintf(stderr, "--font wants sharp or ps2, not %s\n", value);
+                exit(2);
+            }
+            port_options.font_forced = 1;
+        } else if (strcmp(option, "--language") == 0) {
+            DiscLanguage language;
+
+            if (!disc_language_from_code(value, &language)) {
+                fprintf(stderr, "--language wants en, fr, de, it, es or ja, not %s\n", value);
+                exit(2);
+            }
+            port_options.language = value;
+            port_options.language_forced = 1;
+        } else if (strcmp(option, "--glyphs") == 0) {
+            port_options.glyphs = port_glyphs_from_name(value);
+            if (port_options.glyphs < 0) {
+                fprintf(stderr, "--glyphs wants auto, original, playstation, xbox or keyboard, not %s\n", value);
+                exit(2);
+            }
+            port_options.glyphs_forced = 1;
+        } else if (strcmp(option, "--scene-depth") == 0) {
+            port_options.scene_depth = port_scene_depth_from_name(value);
+            if (port_options.scene_depth < 0) {
+                fprintf(stderr, "--scene-depth wants high, medium, low or unsettled, not %s\n", value);
+                exit(2);
+            }
+            port_options.scene_depth_forced = 1;
         } else if (strcmp(option, "--native-draw") == 0) {
             int bits = port_native_draw_parse(value);
 
@@ -677,6 +848,13 @@ static void parse_options(int argc, char **argv) {
             }
             port_options.reflection_clip = strcmp(value, "on") == 0;
             port_options.reflection_clip_forced = 1;
+        } else if (strcmp(option, "--arachnophobia") == 0) {
+            if (strcmp(value, "on") != 0 && strcmp(value, "off") != 0) {
+                fprintf(stderr, "--arachnophobia wants on or off, not %s\n", value);
+                exit(2);
+            }
+            port_options.arachnophobia = strcmp(value, "on") == 0;
+            port_options.arachnophobia_forced = 1;
         } else if (strcmp(option, "--native-layer-z") == 0) {
             if (strcmp(value, "ps2") == 0) {
                 port_options.native_layer_z = 0;
@@ -714,10 +892,15 @@ static void parse_options(int argc, char **argv) {
             port_options.audio_dump = value;
         } else if (strcmp(option, "--record-input") == 0) {
             port_options.record_input = value;
-        } else if (strcmp(option, "--memcard") == 0) {
-            port_options.memcard = value;
+        } else if (strcmp(option, "--saves") == 0) {
+            port_options.saves = value;
+        } else if (strcmp(option, "--import-card") == 0) {
+            import_card = value;
+        } else if (strcmp(option, "--mods") == 0) {
+            port_options.mods = value;
         } else if (strcmp(option, "--controls") == 0) {
-            port_options.controls = value;
+            /* (gone in November 2026: one set of controls, port/sdk/controls.c; still taken, so old scripts run) */
+            fprintf(stderr, "[port] --controls %s: there are no layouts any more; ignored\n", value);
         } else if (strcmp(option, "--dump-dir") == 0) {
             port_options.dump_dir = value;
         } else if (strcmp(option, "--state-save-at") == 0) {
@@ -757,23 +940,21 @@ static void parse_options(int argc, char **argv) {
             }
             port_options.run_speed = spd;
             port_options.run_speed_forced = 1;
-        } else if (strcmp(option, "--fov") == 0) {
-            float f = (float)atof(value);
-            if (!(f >= 60.0f && f <= 130.0f)) {
-                fprintf(stderr, "--fov wants 60 to 130, not %s\n", value);
-                exit(2);
-            }
-            port_options.fov = f;
-            port_options.fov_forced = 1;
         } else {
             usage(argv[0]);
         }
     }
-    if (port_options.disc == NULL) {
+    /* the disc the player chose in the menu's Language row before this program started itself again
+       (port_game_restart_on_disc): beats --disc and KF4_DISC */
+    const char *chosen = getenv("KF4_DISC_CHOSEN");
+    if (chosen != NULL && chosen[0] != 0) {
+        port_options.disc = chosen;
+    }
+    if (port_options.disc == NULL && import_card == NULL) {
         port_options.disc = port_default_disc_path();
     }
-    if (port_options.disc == NULL) {
-        fprintf(stderr, "kf4 needs your own King's Field IV disc: --disc <image.iso or folder> (or KF4_DISC)\n");
+    if (port_options.disc == NULL && import_card == NULL) {
+        fprintf(stderr, "kf4 needs your own King's Field IV disc: --disc <image.iso, image.chd or folder> (or KF4_DISC)\n");
         usage(argv[0]);
     }
 }
@@ -839,38 +1020,46 @@ void port_set_run_speed(float speed) {
 }
 
 float port_fov(void) {
+    uint32_t saved;
+    int fov43 = port_options.fov;
+    double deg;
+
     if (!port_options.fov_forced && (port_options.input != NULL || port_options.record_input != NULL)) {
         return 80.0f;
     }
-    return port_options.fov >= 60.0f && port_options.fov <= 130.0f ? port_options.fov : 100.0f;
-}
-
-void port_set_fov(float degrees) {
-    if (degrees < 70.0f) {
-        degrees = 70.0f;
-    } else if (degrees > 120.0f) {
-        degrees = 120.0f;
-    }
-    if (port_options.fov != degrees) {
-        port_gs_interp_cut_reset();
-    }
-    port_options.fov = port_settings.fov = degrees;
-    port_settings_changed();
-}
-
-float port_fov_scrz(void) {
-    float deg = port_fov();
-    uint32_t saved;
-    float scrz;
-
-    if (deg >= 79.95f && deg <= 80.05f) {
-        return 512.0f;
+    if (fov43 < 30 || fov43 > 120) {
+        fov43 = 64;
     }
     saved = port_host_float_begin();
-    /* At 80 deg (20% mark on the 70..120 slider), tan(40 deg) = 0.83909963, giving scrz = 512.0f */
-    scrz = (float)(512.0 * 0.83909963117728 / tan((double)deg * (3.14159265358979323846 / 360.0)));
+    deg = atan(tan((double)fov43 * (3.14159265358979323846 / 360.0)) * (4.0 / 3.0)) *
+          (360.0 / 3.14159265358979323846);
     port_host_float_end(saved);
-    return scrz;
+    return (float)deg;
+}
+
+void port_set_fov(float degrees_16_9) {
+    uint32_t saved;
+    int fov43;
+
+    if (degrees_16_9 < 70.0f) {
+        degrees_16_9 = 70.0f;
+    } else if (degrees_16_9 > 120.0f) {
+        degrees_16_9 = 120.0f;
+    }
+    saved = port_host_float_begin();
+    fov43 = (int)lround(atan(tan((double)degrees_16_9 * (3.14159265358979323846 / 360.0)) * (3.0 / 4.0)) *
+                        (360.0 / 3.14159265358979323846));
+    port_host_float_end(saved);
+    if (fov43 < 30) {
+        fov43 = 30;
+    } else if (fov43 > 120) {
+        fov43 = 120;
+    }
+    if (port_options.fov != fov43) {
+        port_gs_interp_cut_reset();
+    }
+    port_options.fov = port_settings.fov = fov43;
+    port_settings_changed();
 }
 
 int port_debug_f8(void) {
@@ -957,7 +1146,7 @@ static int parse_cheats(const char *list) {
 }
 
 int port_invincible(void) {
-    return port_options.invincible != 0;
+    return port_options.invincible != 0 || port_cinematic_flying(); /* (nothing hurts the flying camera) */
 }
 
 int port_native_draw(int kind) {
@@ -974,6 +1163,10 @@ int port_native_sky(void) {
 
 int port_reflection_clip(void) {
     return port_options.reflection_clip;
+}
+
+int port_arachnophobia(void) {
+    return port_options.arachnophobia;
 }
 
 int port_test_dma_wait(void) {
@@ -1090,7 +1283,13 @@ static void drained(void *unused) {
     (void)unused;
 }
 
+static int stats_printed;
+
 static void print_stats(void) {
+    if (stats_printed) {
+        return;
+    }
+    stats_printed = 1;
     uint32_t mode = port_host_float_begin(); /* (at exit, which the game's thread may call) */
     double per_second = port_ticks_per_second();
     double vu1 = (double)port_stats.vu1_ticks / per_second;
@@ -1125,28 +1324,132 @@ static void print_stats(void) {
     port_host_float_end(mode);
 }
 
+/* --stats printed now, once (the exit handler then prints nothing): before a run's own exit, while the renderer's
+   Vulkan device is still whole. Exit's handlers run after the statics of Vulkan layers and drivers made since this
+   was registered are gone, and the PC renderer's GPU times wait for the device. */
+void port_print_stats(void) {
+    if (port_options.stats) {
+        print_stats();
+    }
+}
+
+/* The save folder: --saves, or saves in the data folder */
+static void open_save_folder(void) {
+    char folder[1024];
+
+    if (port_options.saves != NULL) {
+        port_saves_open(port_options.saves);
+        return;
+    }
+    snprintf(folder, sizeof(folder), "%s/saves", port_data_dir());
+    port_saves_open(folder);
+}
+
+static const char *read_env(const char *name) {
+    return getenv(name);
+}
+
+/* The clock's cost a read, for a player's log (port_clock_cost: a Windows forced onto the HPET slows every thread) */
+static void log_clock_cost(void) {
+    const PortClockCost clock = port_clock_cost();
+
+    fprintf(stderr, "[kf4] the clock: %.0f ns a read, its counter at %.3f MHz\n", clock.read_ns, clock.counter_mhz);
+    if (clock.read_ns >= PORT_CLOCK_SLOW_NS) {
+        fprintf(stderr, "[kf4] THE CLOCK IS SLOW TO READ on this PC: every thread of the game reads it often and runs "
+                        "slower. On Windows this is the HPET forced on: in an administrator's command prompt, "
+                        "\"bcdedit /deletevalue useplatformclock\", then restart.\n");
+    }
+}
+
+/* The system's language as a two-letter code ("fr"), for a disc with several when neither the command line nor the
+   settings name one; NULL when it cannot be told */
+static const char *system_language(void) {
+    static char code[3];
+#ifdef _WIN32
+    wchar_t name[LOCALE_NAME_MAX_LENGTH];
+
+    if (GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) < 3) {
+        return NULL;
+    }
+    code[0] = (char)name[0];
+    code[1] = (char)name[1];
+#else
+    const char *names[] = {getenv("LC_ALL"), getenv("LC_MESSAGES"), getenv("LANG")};
+    const char *name = NULL;
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && name == NULL; i++) {
+        if (names[i] != NULL && names[i][0] != 0) {
+            name = names[i];
+        }
+    }
+    if (name == NULL || strlen(name) < 2) {
+        return NULL;
+    }
+    code[0] = name[0];
+    code[1] = name[1];
+#endif
+    code[2] = 0;
+    {
+        DiscLanguage language;
+
+        return disc_language_from_code(code, &language) ? code : NULL;
+    }
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    port_name_thread("kf4"); /* (the game's thread: Linux names it after the program, Windows not at all) */
+#ifdef __APPLE__
+    port_vulkan_choose_library(); /* (before anything loads Vulkan: MoltenVK, beside the program or Homebrew's) */
+#endif
     parse_options(argc, argv);
 #ifdef _WIN32
     SetUnhandledExceptionFilter(crash_report);
 #endif
     port_int_divide_init(); /* INT_MIN / -1 as the EE gives it */
+    data_dir_move_old_folders(data_dir_this_system(), read_env); /* from the old name, darker-reality, before any use */
+    if (port_options.mods == NULL && (port_options.headless || port_options.input != NULL) &&
+        getenv("KF4_READ_SETTINGS") == NULL && getenv("KF4_OVERLAY_SHOT") == NULL) {
+        /* a scripted run (a pad script, or headless) has no mods unless --mods names a folder, as it reads no
+           settings.json (port/overlay/settings.c): the tests and picture comparisons play the disc as it is */
+        port_options.mods = "none";
+    }
+    port_mods_scan(port_options.mods); /* the mods' mod.json: their keys named before the bindings are read */
     port_settings_load(); /* settings.json, where the command line left an option alone */
+    if (import_card != NULL) {
+        open_save_folder();
+        exit(port_saves_import_card(import_card) > 0 ? 0 : 1);
+    }
     start_seconds = port_wall_seconds();
     open_log();
     atexit(close_log);
-    if (port_options.stats) {
-        atexit(print_stats);
+    if (!port_build_optimized) {
+        fprintf(stderr, "[kf4] THIS BUILD IS NOT OPTIMIZED: it runs several times slower and stutters. Build with "
+                        "CMAKE_BUILD_TYPE RelWithDebInfo or Release (the presets and the launcher do).\n");
     }
+    port_play_process();
+    port_play_thread(); /* (the game's thread) */
+    log_clock_cost();
+    port_gs_find_vulkan_layers(); /* (before any thread: it sets the Vulkan loader's variables) */
+    if (port_options.stats) {
+        atexit(print_stats); /* (a run's own end prints them before exit: port_print_stats) */
+    }
+    port_frame_profiler_start(); /* KF4_PROFILE, KF4_PROFILE_OUT, KF4_PROFILE_SPIKE */
+    atexit(port_frame_profiler_stop);
     port_memory_init();
     port_address_init();
-    port_disc_open(port_options.disc);
-    port_mc_init();
+    port_disc_open(port_options.disc, port_options.language != NULL && port_options.language[0] != 0
+                                          ? port_options.language
+                                          : system_language());
+    port_disc_fixes_apply(); /* another release's data made the USA release's where it is not language */
+    port_mods_open(port_options.mods); /* replacement files and text, read in place of the disc's */
+    port_mod_plugins_load(); /* the mods' plugins (port/include/port/mod_api.h) */
+    open_save_folder();
     port_kernel_init();
     port_dmac_start();
     port_debug_init(gs_capture_at); /* before the GS: a capture asked for makes a --headless run draw */
+    port_video_open_window(); /* (before the GS: the PC renderer chooses a GPU that can present to it) */
     port_gs_init();
     port_pad_init();
     port_video_init();
