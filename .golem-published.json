@@ -1,0 +1,12 @@
+{
+  "gameKey": "kings-field-iv",
+  "rawTitle": "King's Field IV",
+  "displayTitle": "King's Field: The Ancient City",
+  "platform": "ps2",
+  "repoName": "kf4ps2-golem",
+  "repoUrl": "https://github.com/sheeshfr-mods/kf4ps2-golem",
+  "isFork": false,
+  "isPlayable": false,
+  "upstreamUrl": "https://github.com/Voicedrew11/holyland",
+  "lastSyncedUtc": "2026-12-12T02:26:00Z"
+}

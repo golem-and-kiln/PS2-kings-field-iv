@@ -1,0 +1,663 @@
+diff --git a/src/game/script/script.c b/src/game/script/script.c
+index 30e7a09cf8de4b240ae97b62c7100042383f4d5a..16b9b74d075af16e1c4deb1b30836943c8ce27d9 100644
+--- a/src/game/script/script.c
++++ b/src/game/script/script.c
+@@ -15,8 +15,9 @@
+ #include "player/player.h"
+ #include "sound/sound.h"
+ #include "ui/splash.h"
++#include "core/game.h"
++#include <string.h>
+ 
+-void *memset(void *, int, u32);
+ void Sound_SetBgmVolume(int level);
+ void Sound_SetBankVolumes(int level);
+ void Player_Kill(void);
+@@ -24,12 +25,13 @@ int Game_GetSpawnDeathCount(int map, int entry);
+ void Game_MoveRecollectionPage(u32 source_page, u32 dest_page);
+ void Game_MarkMessageHeard(int flag);
+ 
+-extern char script_error_flags[];
++extern ClockControl D_00432820;
++#define script_error_flags (D_00432820.script_error_flags)
+ extern u8 *script_game_var_blocks[];
+ extern ScriptCommandHandler script_general_command_handlers[];
+ extern ScriptCommandHandler script_world_command_handlers[];
+ extern ScriptCommandHandler script_entity_command_handlers[];
+-extern f32 D_004325E8[];
++extern CameraState camera_state;
+ extern u8 recollection_pages[50];
+ extern u8 game_options[];
+ extern SoundLoadQueue sound_load_queue;
+@@ -43,6 +45,38 @@ static u32 *script_top;                     /* 0x4473E8 the current map's script
+ static u8 shared_vars[0x400];               /* 0x1DFAFB0 the variables all threads share */
+ static ScriptThread threads[24];            /* 0x1DFB3B0 */
+ 
++/* PC: which threads run an event, for quick saves (Script_EventRunning, game/quicksave.c). A save image holds
++   the world's flags but no script thread, so a save taken while a script the game set off in play is still
++   running keeps what the script has done so far and loses the rest of it. The Dark Knight's door on map 036
++   (use script 4107) opens, waits for the player to walk 390 away, then closes and, if he went in, shows the
++   text and sets the knight on (map script flag 36:11); a save taken while it was open came back with the door
++   open and nothing left to close it, and the knight held by the map's start script (9005) for good.
++   An event's thread is one the game starts from outside the interpreter (an object's use, item-use or break
++   script, a person's talk or item script, a death script, an item's pickup script), not the map's start
++   script (0x7FFF). Threads a script starts (command 2) are not counted: the map's start script starts its own
++   loops, which it starts again from the flags when the map is entered, and events start some of the same
++   (map 027's item-use 5001 starts 9003, a light loop that never ends; map 102's 4201-4203 start timers that
++   run for minutes), so counting them would hold quick saves for good. In all 64 maps every event script that
++   waits does so for something the player does soon: a door's for him to walk away, map 002's eighth death
++   (3004 and the like) for him to walk off and open door 104. */
++static u8 thread_is_event[24];
++static int stepping_threads; /* Script_UpdateAll is stepping the threads */
++
++static void Script_MarkStarted(int index, int script_id) {
++    thread_is_event[index] = !stepping_threads && script_id != 0x7FFF;
++}
++
++int Script_EventRunning(void) {
++    int i;
++
++    for (i = 0; i < 24; i++) {
++        if (threads[i].script_id != 0 && thread_is_event[i]) {
++            return threads[i].script_id;
++        }
++    }
++    return 0;
++}
++
+ static int Script_StartAlways(int script_id, int argument);
+ static int Script_IsThreadBusy(int index);
+ static int Script_FindFreeCommand(ScriptThread *thread);
+@@ -76,7 +110,7 @@ void Script_FillWords(void *dest, int count, int value) {
+ 
+ /* Gets the interpreter ready for a map's script (MapSlot.script, its address as a word): every thread is
+    freed and set at the top of it, and the shared variables are cleared. */
+-void Script_Init(s32 script_data) {
++void Script_Init(sptr script_data) {
+     ScriptThread *thread;
+     u8 *first_command;
+     u8 *end;
+@@ -93,7 +127,7 @@ void Script_Init(s32 script_data) {
+         thread->script_id = 0;
+         thread++;
+         first_command += sizeof(ScriptThread);
+-    } while ((s32)thread < (s32)end);
++    } while ((u8 *)thread < end);
+ }
+ 
+ /* Starts the script `script_id` in a free thread unless it is running already: looks its label (word
+@@ -120,8 +154,9 @@ int Script_Start(int script_id, int argument) {
+         script_error_flags[SCRIPT_ERROR_NO_FREE_THREAD] = 1;
+         return 0;
+     }
+-    *(void **)&thread->argument = (void *)argument; // match: stored as a pointer, so the word read below does not wait for it
++    thread->argument = argument;
+     thread->script_id = script_id;
++    Script_MarkStarted(slot_index, script_id);
+     thread->cursor = script_top;
+     while (TRUE) {
+         word = *thread->cursor;
+@@ -164,8 +199,9 @@ static int Script_StartAlways(int script_id, int argument) {
+         script_error_flags[SCRIPT_ERROR_NO_FREE_THREAD] = 1;
+         return 0;
+     }
+-    *(void **)&thread->argument = (void *)argument; // match: stored as a pointer, so the word read below does not wait for it
++    thread->argument = argument;
+     thread->script_id = script_id;
++    Script_MarkStarted(slot_index, script_id);
+     thread->cursor = script_top;
+     while (TRUE) { // match: no end-label test here; an unknown id reads past the script
+         word = *thread->cursor;
+@@ -199,7 +235,7 @@ int Script_IsRunning(int script_id) {
+             return TRUE;
+         }
+         thread++;
+-    } while ((s32)thread < (s32)end);
++    } while (thread < end);
+     return FALSE;
+ }
+ 
+@@ -216,7 +252,7 @@ static int Script_FindFreeCommand(ScriptThread *thread) {
+         script_error_flags[SCRIPT_ERROR_NO_FREE_COMMAND] = 1;
+         return 0;
+     }
+-    // match: no return here (never reached: the loop only ends with i == 16)
++    return 0; /* never reached: the loop only ends with i == 16 */
+ }
+ 
+ /* Steps over one word of a script and its operands; returns where the next word is. */
+@@ -259,6 +295,7 @@ int Script_UpdateAll(void) {
+     char unused[0x30]; // match: retail reserves 0x30 bytes it never uses
+ 
+     command_count = 0;
++    stepping_threads = 1; /* PC: Script_MarkStarted */
+     for (i = 0; i < 24; i++) {
+         thread = &threads[i];
+         if (thread->script_id != 0) {
+@@ -270,6 +307,7 @@ int Script_UpdateAll(void) {
+             }
+         }
+     }
++    stepping_threads = 0;
+     return command_count;
+ }
+ 
+@@ -398,8 +436,8 @@ static int Script_Advance(ScriptThread *thread) {
+             cursor = Script_EvalSet(thread, cursor);
+             break;
+         case SCRIPT_WORD_HALT:
+-            // match: Script_HaltCursor is a stub that takes nothing and returns 0, so the cursor becomes NULL
+-            cursor = (u32 *)((int (*)(u32 *))Script_HaltCursor)(cursor);
++            /* Script_HaltCursor is a stub that takes nothing and returns 0, so the cursor becomes NULL */
++            cursor = (u32 *)(sptr)Script_HaltCursor();
+             running = no_wait;
+             started = TRUE;
+             thread->commands[Script_FindFreeCommand(thread)].active = 4;
+@@ -667,14 +705,168 @@ static void Script_ReadArg(ScriptThread *thread, u32 *source, ScriptArg *result)
+     }
+ }
+ 
++/* Scripts address the game variable blocks by their PS2 byte offsets. Three blocks are runtime structs whose
++   pointer fields move what follows them on the PC (GameStatus from 0x40, EventRunner from 0x50, PlayerState from
++   0x204), and the button words (blocks 0x33 on) are separate globals that lay one after another on the PS2, so
++   a script may reach the next one through a block. Script_GameVarAt turns a block and PS2 offset into the PC
++   address of that byte; the readers and writers go through it a byte at a time. */
++typedef struct {
++    u16 ps2;                        /* the PS2 offset a field starts at */
++    u16 pc;                         /* its PC offset */
++} ScriptVarField;
++
++#define SCRIPT_VAR_FIELD(T, field, ps2_offset) { ps2_offset, offsetof(T, field) }
++
++extern GameStatus game_status;
++extern EventRunner view_ray_status;
++extern u16 forward_button, back_button, turn_right_button, turn_left_button, step_right_button, step_left_button;
++extern u16 look_down_button, look_up_button, attack_button, magic_button, action_button, menu_button;
++extern u16 shortcut_button, pause_button;
++
++/* the fields before the first entry past 0 lie at the same offsets on both */
++LAYOUT_OFFSET(GameStatus, pad38, 0x38);
++static const ScriptVarField game_status_var_fields[] = {
++    { 0, 0 },
++    SCRIPT_VAR_FIELD(GameStatus, effect_owner, 0x40),
++    SCRIPT_VAR_FIELD(GameStatus, item_use_cooldown, 0x44),
++};
++LAYOUT_OFFSET(EventRunner, target_distance, 0x4C);
++static const ScriptVarField view_ray_var_fields[] = {
++    { 0, 0 },
++    SCRIPT_VAR_FIELD(EventRunner, current, 0x50),
++    SCRIPT_VAR_FIELD(EventRunner, facing_entity, 0x54),
++    SCRIPT_VAR_FIELD(EventRunner, facing_item, 0x58),
++};
++LAYOUT_OFFSET(PlayerState, landing_slow_timer, 0x200);
++static const ScriptVarField player_state_var_fields[] = {
++    { 0, 0 },
++    SCRIPT_VAR_FIELD(PlayerState, landing_slow_timer, 0x200),
++    SCRIPT_VAR_FIELD(PlayerState, stepped_on_entity, 0x204),
++    SCRIPT_VAR_FIELD(PlayerState, floor_map_object, 0x208),
++    SCRIPT_VAR_FIELD(PlayerState, touched_map_object, 0x20C),
++    SCRIPT_VAR_FIELD(PlayerState, floor_material, 0x210),
++    SCRIPT_VAR_FIELD(PlayerState, unk211, 0x211),
++    SCRIPT_VAR_FIELD(PlayerState, pad212, 0x212),
++    SCRIPT_VAR_FIELD(PlayerState, unk214, 0x214),
++    SCRIPT_VAR_FIELD(PlayerState, pad218, 0x218),
++    SCRIPT_VAR_FIELD(PlayerState, aim, 0x220),
++    SCRIPT_VAR_FIELD(PlayerState, aim_speed, 0x230),
++    SCRIPT_VAR_FIELD(PlayerState, view_tilt_frames, 0x234),
++    SCRIPT_VAR_FIELD(PlayerState, view_tilt_pitch, 0x238),
++    SCRIPT_VAR_FIELD(PlayerState, view_tilt_roll, 0x23C),
++    SCRIPT_VAR_FIELD(PlayerState, floor_push, 0x240),
++    SCRIPT_VAR_FIELD(PlayerState, record_flag_block, 0x250),
++    SCRIPT_VAR_FIELD(PlayerState, pad251, 0x251),
++    SCRIPT_VAR_FIELD(PlayerState, map_index, 0x252),
++    SCRIPT_VAR_FIELD(PlayerState, frames_since_item_action, 0x254),
++    SCRIPT_VAR_FIELD(PlayerState, item_action_step, 0x258),
++    SCRIPT_VAR_FIELD(PlayerState, cast_launched_shot, 0x259),
++    SCRIPT_VAR_FIELD(PlayerState, magic2_asked, 0x25A),
++    SCRIPT_VAR_FIELD(PlayerState, magic1_asked, 0x25B),
++    SCRIPT_VAR_FIELD(PlayerState, magic1_window, 0x25C),
++    SCRIPT_VAR_FIELD(PlayerState, magic2_armed, 0x25D),
++    SCRIPT_VAR_FIELD(PlayerState, magic2_state, 0x25E),
++    SCRIPT_VAR_FIELD(PlayerState, magic1_state, 0x25F),
++    SCRIPT_VAR_FIELD(PlayerState, weapon_bounced, 0x261),
++    SCRIPT_VAR_FIELD(PlayerState, struck_solid_object, 0x262),
++    SCRIPT_VAR_FIELD(PlayerState, swing_ended, 0x263),
++    SCRIPT_VAR_FIELD(PlayerState, charging_magic, 0x264),
++    SCRIPT_VAR_FIELD(PlayerState, pad265, 0x265),
++    SCRIPT_VAR_FIELD(PlayerState, swing_shot, 0x268),
++    SCRIPT_VAR_FIELD(PlayerState, swing_shot.strength_gauge, 0x26A),
++    SCRIPT_VAR_FIELD(PlayerState, swing_shot.attack_request, 0x26C),
++    SCRIPT_VAR_FIELD(PlayerState, swing_shot.worn_item_stats, 0x270),
++    SCRIPT_VAR_FIELD(PlayerState, swing_shot.pad1A, 0x282),
++    SCRIPT_VAR_FIELD(PlayerState, swing_shot.player_power, 0x288),
++    SCRIPT_VAR_FIELD(PlayerState, swing_shot.player_magic, 0x28A),
++    SCRIPT_VAR_FIELD(PlayerState, swing_shot.weapon_index, 0x28C),
++    SCRIPT_VAR_FIELD(PlayerState, swing_shot.magic_id, 0x28E),
++    SCRIPT_VAR_FIELD(PlayerState, swing_shot.pad28, 0x290),
++    SCRIPT_VAR_FIELD(PlayerState, draw_motion_complete, 0x298),
++    SCRIPT_VAR_FIELD(PlayerState, pad299, 0x299),
++    SCRIPT_VAR_FIELD(PlayerState, mp_drain_tint, 0x29C),
++    SCRIPT_VAR_FIELD(PlayerState, pending_mp_drain, 0x2A0),
++    SCRIPT_VAR_FIELD(PlayerState, fade_area, 0x2A4),
++    SCRIPT_VAR_FIELD(PlayerState, screen_fade, 0x2A8),
++    SCRIPT_VAR_FIELD(PlayerState, screen_fade_step, 0x2AC),
++    SCRIPT_VAR_FIELD(PlayerState, hp_step_remaining, 0x2B0),
++    SCRIPT_VAR_FIELD(PlayerState, hp_step_period, 0x2B4),
++    SCRIPT_VAR_FIELD(PlayerState, flag_timers, 0x2B8),
++    SCRIPT_VAR_FIELD(PlayerState, ailment0_start_frame, 0x2C4),
++    SCRIPT_VAR_FIELD(PlayerState, ailment1_start_frame, 0x2C8),
++    SCRIPT_VAR_FIELD(PlayerState, ailment2_start_frame, 0x2CC),
++    SCRIPT_VAR_FIELD(PlayerState, ailment3_start_frame, 0x2D0),
++    SCRIPT_VAR_FIELD(PlayerState, ailment4_start_frame, 0x2D4),
++    SCRIPT_VAR_FIELD(PlayerState, ailment5_start_frame, 0x2D8),
++    SCRIPT_VAR_FIELD(PlayerState, ailment0_slow_timer, 0x2DC),
++    SCRIPT_VAR_FIELD(PlayerState, light_spell_timer, 0x2E0),
++    SCRIPT_VAR_FIELD(PlayerState, intimidate_timer, 0x2E4),
++    SCRIPT_VAR_FIELD(PlayerState, intimidate_range, 0x2E8),
++    SCRIPT_VAR_FIELD(PlayerState, rage_timer, 0x2EC),
++    SCRIPT_VAR_FIELD(PlayerState, rage_power_bonus, 0x2F0),
++    SCRIPT_VAR_FIELD(PlayerState, pad2F4, 0x2F4),
++};
++
++/* the button words in their PS2 order (0x44692C on, two bytes each) */
++static u16 *const script_button_words[] = {
++    &forward_button, &back_button, &turn_right_button, &turn_left_button, &step_right_button, &step_left_button,
++    &look_down_button, &look_up_button, &attack_button, &magic_button, &action_button, &menu_button,
++    &shortcut_button, &pause_button,
++};
++
++static u8 *Script_MapVarField(u8 *base, const ScriptVarField *fields, int count, int offset) {
++    int i = count - 1;
++
++    while (i > 0 && fields[i].ps2 > offset) {
++        i--;
++    }
++    return base + fields[i].pc + (offset - fields[i].ps2);
++}
++
++/* The PC address of the byte at PS2 offset `offset` of game variable block `block`. */
++static u8 *Script_GameVarAt(u32 block, int offset) {
++    u8 *base = script_game_var_blocks[block];
++    int i;
++
++    if (base == (u8 *)&game_status) {
++        return Script_MapVarField(base, game_status_var_fields, (sizeof(game_status_var_fields) / sizeof(game_status_var_fields[0])), offset);
++    }
++    if (base == (u8 *)&view_ray_status) {
++        return Script_MapVarField(base, view_ray_var_fields, (sizeof(view_ray_var_fields) / sizeof(view_ray_var_fields[0])), offset);
++    }
++    if (base == (u8 *)&player_state) {
++        return Script_MapVarField(base, player_state_var_fields, (sizeof(player_state_var_fields) / sizeof(player_state_var_fields[0])), offset);
++    }
++    for (i = 0; i < (int)(sizeof(script_button_words) / sizeof(script_button_words[0])); i++) {
++        if (base == (u8 *)script_button_words[i]) {
++            i += offset >> 1;
++            if (offset >= 0 && i < (int)(sizeof(script_button_words) / sizeof(script_button_words[0]))) {
++                return (u8 *)script_button_words[i] + (offset & 1);
++            }
++            break;
++        }
++    }
++    return base + offset;
++}
++
++/* the bytes a value of script type `type` takes */
++static int Script_GameVarSize(u16 type) {
++    return type < 2 ? 1 : type < 4 ? 2 : 4;
++}
++
+ /* Reads a game variable: the low byte of `code` picks the block in script_game_var_blocks, the byte above it the
+    value's type. */
+ static void Script_ReadGameVar(ScriptArg *result, u32 code, int offset) {
++    u8 bytes[4] __attribute__((aligned(4)));
+     u8 *source;
+     u16 type;
++    int i;
+ 
+-    source = script_game_var_blocks[code & 0xFF] + offset;
+     type = code >> 8;
++    for (i = 0; i < Script_GameVarSize(type); i++) {
++        bytes[i] = *Script_GameVarAt(code & 0xFF, offset + i); /* retail: the block's address plus offset */
++    }
++    source = bytes;
+     switch (type) {
+     case 0:
+         result->value = *(s8 *)source;
+@@ -765,10 +957,19 @@ static void Script_ReadLocalVar(ScriptArg *result, ScriptThread *thread, u32 cod
+ /* Writes a game variable: the low byte of `code` picks the block in script_game_var_blocks, the byte above it the
+    value's type. */
+ static void Script_WriteGameVar(ScriptArg *source, u32 code, int offset) {
++    u8 bytes[4] __attribute__((aligned(4)));
+     u8 *dest;
+     u16 type;
++    int i;
++
++    if ((code & 0xFF) == 10) {
++        /* Never let 008.map's early-game cave healing trickle exhaust its use count or dry up. */
++        if (offset == 0x210 || (offset == 0x20C && (u8)source->value >= 2)) {
++            return;
++        }
++    }
+ 
+-    dest = script_game_var_blocks[code & 0xFF] + offset;
++    dest = bytes; /* retail: the block's address plus offset */
+     type = code >> 8;
+     switch (type) {
+     case 0:
+@@ -784,6 +985,11 @@ static void Script_WriteGameVar(ScriptArg *source, u32 code, int offset) {
+     case SCRIPT_TYPE_FLOAT:
+         *(s32 *)dest = source->value;
+         break;
++    default:
++        return;
++    }
++    for (i = 0; i < Script_GameVarSize(type); i++) {
++        *Script_GameVarAt(code & 0xFF, offset + i) = bytes[i];
+     }
+ }
+ 
+@@ -919,6 +1125,7 @@ int Script_StoreResult(ScriptArg *target, int value) {
+     default:
+         script_error_flags[SCRIPT_ERROR_BAD_INT_TARGET] = 1;
+     }
++    return 0; /* retail returns whatever $2 held; no caller reads it */
+ }
+ 
+ /* The float form of Script_StoreResult: writes the bits of `value` to the variable `target` names. */
+@@ -1060,10 +1267,10 @@ void ScriptCmd_WaitForever19(void) {
+ void ScriptCmd_WaitForever20(void) {
+ }
+ 
+-/* Command 29: sets the camera's word at 0x48 (D_004325E8, which Map_ResetGameState starts at 512.0f) to the
++/* Command 29: sets the camera's word at 0x48 (CameraState.screen_scale, which Map_ResetGameState starts at 512.0f) to the
+    float argument, then finishes. No reader of the word is known. */
+ void ScriptCmd_SetCameraUnk48(ScriptFloatValueCommand *command) {
+-    D_004325E8[0] = command->value.value;
++    camera_state.screen_scale = command->value.value;
+     command->active = 0;
+ }
+ 
+diff --git a/src/game/script/script.h b/src/game/script/script.h
+index 8e01e7fb35a0a30bb234e4915cf2f4392274d672..3599107f126bcb0aae8d717e2596780f4b2c1c3c 100644
+--- a/src/game/script/script.h
++++ b/src/game/script/script.h
+@@ -526,13 +526,15 @@ typedef struct {
+ } ScriptSetFlagsCommand;
+ 
+ /* Gets the interpreter ready for a map's script (the address as a word). */
+-void Script_Init(s32 script_data);
++void Script_Init(sptr script_data);
+ /* Starts a script in a free thread unless it is running already; returns the thread's index. */
+ int Script_Start(int script_id, int argument);
+ /* TRUE if a thread is running the script. */
+ int Script_IsRunning(int script_id);
+ /* Runs the script threads for a frame. */
+ int Script_UpdateAll(void);
++/* PC: the id of a script the game set off in play that is still running (0: none), for quick saves. */
++int Script_EventRunning(void);
+ /* Writes a command's answer to the variable the argument `target` names. The float form,
+    Script_StoreFloatResult, is declared by its callers: they pass a double (see script/script_world.c). */
+ int Script_StoreResult(ScriptArg *target, int value);
+diff --git a/src/game/script/script_entity.c b/src/game/script/script_entity.c
+index abcc6eafddb32a44163faaa6051d0ab8b62876af..98168b1c372f86826be58aa3edee1982c8acdc15 100644
+--- a/src/game/script/script_entity.c
++++ b/src/game/script/script_entity.c
+@@ -9,7 +9,7 @@
+ #include "ui/message.h"
+ #include "player/player.h"
+ 
+-int Script_StoreFloatResult(ScriptArg *target, double value); // match: the definition takes a float, but retail converts the argument to double here (fptodp): there was no prototype in scope
++int Script_StoreFloatResult(ScriptArg *target, f32 value);
+ int rand(void);
+ float atan2f(float, float);
+ double sqrt(double);
+@@ -20,7 +20,7 @@ void Vector_Add(void *dest, void *a, void *b);
+ void Game_MarkMessageHeard(int flag);
+ int Motion_Start(void *, int, int, u32, int);
+ int Motion_Step(void *, int);
+-int Motion_BlendToPose(f32, void *); // match: retail leaves a value in $2
++int Motion_BlendToPose(EntityModel *, f32);
+ float EntityMath_HeadingTo(float *from, float *to);
+ float EntityMath_AngleDifference(float angle, float heading);
+ void EntityAi_SetState(char *, u8);
+@@ -276,10 +276,11 @@ int ScriptCmd_BlendEntityMotion(ScriptMotionBlendCommand *command) {
+     if (entity != NULL && (entity->flags & (ENTITY_FLAG_ACTIVE_LIST | ENTITY_FLAG_LIVE | ENTITY_FLAG_DYING_MASK)) == 3 && entity->hit_points != 0) {
+         entity_model = entity->model;
+         if (entity_model->level_tables->blend_left != 0) {
+-            return Motion_BlendToPose(command->weight.value, entity_model);
++            return Motion_BlendToPose(entity_model, command->weight.value);
+         }
+     }
+     command->active = 0;
++    return 0; /* retail returns whatever $2 held; the handler table calls it as void */
+ }
+ 
+ /* Command 238: turns the entity `target_id` to face the player (state 4, EntityAi_SetState: on the spot for
+@@ -645,7 +646,7 @@ void ScriptCmd_Distance2D(ScriptDistance2DCommand *command) {
+     delta_x = command->a_x.value - command->b_x.value;
+     delta_y = command->a_y.value - command->b_y.value;
+     distance_sq = delta_x * delta_x + delta_y * delta_y;
+-    distance = sqrt(distance_sq);
++    distance = ps2_dtof(sqrt(distance_sq));
+     Script_StoreFloatResult(&command->result, distance);
+     command->active = 0;
+ }
+@@ -663,7 +664,7 @@ void ScriptCmd_Distance(ScriptDistanceCommand *command) {
+     delta_y = command->a_y.value - command->b_y.value;
+     delta_z = command->a_z.value - command->b_z.value;
+     distance_sq = delta_x * delta_x + delta_y * delta_y + delta_z * delta_z;
+-    distance = sqrt(distance_sq);
++    distance = ps2_dtof(sqrt(distance_sq));
+     Script_StoreFloatResult(&command->result, distance);
+     command->active = 0;
+ }
+diff --git a/src/game/script/script_tables.c b/src/game/script/script_tables.c
+index 1d6ebfbbeabe340b2485e2b989f5f579b956e6f4..d20bcfb6b1a058045f00476c74afd5924bf807aa 100644
+--- a/src/game/script/script_tables.c
++++ b/src/game/script/script_tables.c
+@@ -233,6 +233,10 @@ ScriptCommandHandler script_general_command_handlers[0x64] = {
+     ScriptCmd_Stall, ScriptCmd_Stall, ScriptCmd_Stall, ScriptCmd_Stall,
+ }; /* 0x4331B0 commands 0 to 0x63 */
+ 
++/* Scripts address these blocks by their PS2 byte offsets. Three of them are runtime structs whose pointer
++   fields move what follows on the PC: game_status from 0x40 (GameStatus.effect_owner), view_ray_status from 0x50
++   (EventRunner.current) and player_state from 0x204 (PlayerState.stepped_on_entity); Script_GameVarAt
++   (script/script.c) maps those offsets to the PC fields, and the button words' to the next button. */
+ u8 *script_game_var_blocks[0x40] = {
+     game_status, camera_state, player_state, view_ray_status,
+     item_counts, trade_stock_1, trade_stock_2, trade_stock_3,
+diff --git a/src/game/script/script_world.c b/src/game/script/script_world.c
+index 73a59f5a4475c4976708eec0b8bbb67ab690f0f1..ac0ad97f2f2c8b1f84797f2bcca09f787b598f32 100644
+--- a/src/game/script/script_world.c
++++ b/src/game/script/script_world.c
+@@ -13,9 +13,9 @@
+ #include "model/model.h"
+ #include "player/player.h"
+ #include "effect/shot.h"
++#include <string.h>
+ 
+-void *memset(void *, int, u32);
+-int Script_StoreFloatResult(ScriptArg *target, double value); // match: the definition takes a float, but retail converts the argument to double here (fptodp): there was no prototype in scope
++int Script_StoreFloatResult(ScriptArg *target, f32 value);
+ int MapItem_PlaceFixedById(int map, int item_id);
+ int MapItem_StartPickupById(int item_id, int value);
+ ItemNode *MapItem_GetFixedById(int item_id);
+@@ -30,14 +30,14 @@ int Attack_LaunchMagicEffect(u16, void *, void *, void *, void *);
+ void MapChange_StartToMap(int map_tag);
+ int Sound_PlayCommonAt(float range, int sound, float *position);
+ int Sound_PlayMapAtRange(u8 sound, u8 mode, float *position, float range);
+-void Sound_StartTaggedAt(s8 sound_id, u8 voice, u8 mode, f32 volume, Vector4Arg position); // match: retail passes the position as a struct; the definition takes a pointer
++s32 Sound_StartTaggedAt(s8 sound_id, u8 voice, u8 mode, f32 volume, Vector4Arg *position);
+ int Sound_StopTagged(char tag);
+ s32 Sound_StartTaggedAlong(s8 sound_id, u8 voice, u8 mode, Vector4Arg *origin, Vector4Arg *target, f32 volume);
+ int Sound_PlayMapVolume(u8 sound, int volume);
+ int Sound_StartTagged(s8 sound, u8 voice, int volume);
+ void Sound_StopVoice(s8 slot);
+ void Input_StartRumble(u8 strength, u8 duration, u8 delay);
+-void Menu_AddKeyItem(u32, u32, int); // match: three arguments are passed; the definition takes the first alone
++void Menu_AddKeyItem(s32 key);
+ 
+ extern int current_map_slot;
+ extern int map_load_committed;
+@@ -625,7 +625,7 @@ void ScriptCmd_AddItem(ScriptPairCommand *command) {
+                 }
+             }
+             if (((u8 *)item_common_defs)[def_offset] == 3) {
+-                Menu_AddKeyItem(item, item, def_offset);
++                Menu_AddKeyItem(item);
+             }
+         } else {
+             if (item_counts[item] >= 2) {
+@@ -656,6 +656,9 @@ void ScriptCmd_AddPlayerHp(ScriptValueCommand *command) {
+     s32 amount;
+ 
+     amount = command->value.value + player->hp_now;
++    if (command->value.value < 0 && port_invincible()) {
++        amount = player->hp_now; /* PC: no scripted damage with --invincible */
++    }
+     if (amount < 0) {
+         player->hp_now = 0;
+     } else if (player->hp_max < amount) {
+@@ -837,7 +840,7 @@ void ScriptCmd_SetPropColor(ScriptObjectValuesCommand *command) {
+ 
+     prop = Map_GetRecordById(current_map_slot, command->target_id.value);
+     if (prop != NULL) {
+-        Model_SetVertexColour(prop->model, command->values[0].value, command->values[1].value, command->values[2].value,
++        Model_SetVertexColour(MAP_RECORD_MODEL(prop), command->values[0].value, command->values[1].value, command->values[2].value,
+                       command->values[3].value);
+     }
+     command->active = 0;
+@@ -902,8 +905,8 @@ void ScriptCmd_MovePropTo(ScriptMoveCommand *command) {
+         command->active = 0;
+         return;
+     }
+-    model = prop->model;
+-    if (command->x.value == prop->model->position.x && command->y.value == prop->model->position.y &&
++    model = MAP_RECORD_MODEL(prop);
++    if (command->x.value == MAP_RECORD_MODEL(prop)->position.x && command->y.value == MAP_RECORD_MODEL(prop)->position.y &&
+         command->z.value == model->position.z) {
+         command->active = 0;
+         return;
+@@ -914,9 +917,9 @@ void ScriptCmd_MovePropTo(ScriptMoveCommand *command) {
+         frames = 1;
+     }
+     divisor = (f32)frames;
+-    offset[0] = (command->x.value - prop->model->position.x) / divisor;
+-    offset[1] = (command->y.value - prop->model->position.y) / divisor;
+-    offset[2] = (command->z.value - prop->model->position.z) / divisor;
++    offset[0] = (command->x.value - MAP_RECORD_MODEL(prop)->position.x) / divisor;
++    offset[1] = (command->y.value - MAP_RECORD_MODEL(prop)->position.y) / divisor;
++    offset[2] = (command->z.value - MAP_RECORD_MODEL(prop)->position.z) / divisor;
+     offset[3] = 0.0f;
+     Map_OffsetRecord(prop, offset);
+     if (--command->frames.value == 0) {
+@@ -933,17 +936,17 @@ void ScriptCmd_TurnPropTo(ScriptMoveCommand *command) {
+         command->active = 0;
+         return;
+     }
+-    if (command->x.value == prop->model->rotation.x && command->y.value == prop->model->rotation.y &&
+-        command->z.value == prop->model->rotation.z) {
++    if (command->x.value == MAP_RECORD_MODEL(prop)->rotation.x && command->y.value == MAP_RECORD_MODEL(prop)->rotation.y &&
++        command->z.value == MAP_RECORD_MODEL(prop)->rotation.z) {
+         command->active = 0;
+         return;
+     }
+     if (command->frames.value == 0) {
+         command->frames.value = 1;
+     }
+-    Angle_EaseToward(command->x.value, &prop->model->rotation.x, command->frames.value);
+-    Angle_EaseToward(command->y.value, &prop->model->rotation.y, command->frames.value);
+-    Angle_EaseToward(command->z.value, &prop->model->rotation.z, command->frames.value);
++    Angle_EaseToward(command->x.value, &MAP_RECORD_MODEL(prop)->rotation.x, command->frames.value);
++    Angle_EaseToward(command->y.value, &MAP_RECORD_MODEL(prop)->rotation.y, command->frames.value);
++    Angle_EaseToward(command->z.value, &MAP_RECORD_MODEL(prop)->rotation.z, command->frames.value);
+     if (--command->frames.value == 0) {
+         command->active = 0;
+     }
+@@ -974,9 +977,9 @@ void ScriptCmd_TurnPropBy(ScriptMoveCommand *command) {
+         command->active = 0;
+         return;
+     }
+-    prop->model->rotation.x = Angle_Wrap(prop->model->rotation.x + command->x.value);
+-    prop->model->rotation.y = Angle_Wrap(prop->model->rotation.y + command->y.value);
+-    prop->model->rotation.z = Angle_Wrap(prop->model->rotation.z + command->z.value);
++    MAP_RECORD_MODEL(prop)->rotation.x = Angle_Wrap(MAP_RECORD_MODEL(prop)->rotation.x + command->x.value);
++    MAP_RECORD_MODEL(prop)->rotation.y = Angle_Wrap(MAP_RECORD_MODEL(prop)->rotation.y + command->y.value);
++    MAP_RECORD_MODEL(prop)->rotation.z = Angle_Wrap(MAP_RECORD_MODEL(prop)->rotation.z + command->z.value);
+     steps_left = command->frames.value - 1;
+     command->frames.value = steps_left;
+     if (steps_left < 0) {
+@@ -991,9 +994,9 @@ void ScriptCmd_GetPropPosition(ScriptPointCommand *command) {
+ 
+     prop = Map_GetRecordById(current_map_slot, command->object_id.value);
+     if (prop != NULL) {
+-        Script_StoreFloatResult((ScriptArg *)&command->from_x, prop->model->position.x);
+-        Script_StoreFloatResult((ScriptArg *)&command->from_y, prop->model->position.y);
+-        Script_StoreFloatResult((ScriptArg *)&command->from_z, prop->model->position.z);
++        Script_StoreFloatResult((ScriptArg *)&command->from_x, MAP_RECORD_MODEL(prop)->position.x);
++        Script_StoreFloatResult((ScriptArg *)&command->from_y, MAP_RECORD_MODEL(prop)->position.y);
++        Script_StoreFloatResult((ScriptArg *)&command->from_z, MAP_RECORD_MODEL(prop)->position.z);
+     }
+     command->active = 0;
+ }
+@@ -1005,9 +1008,9 @@ void ScriptCmd_GetPropRotation(ScriptMoveCommand *command) {
+ 
+     prop = Map_GetRecordById(current_map_slot, command->target_id.value);
+     if (prop != NULL) {
+-        Script_StoreFloatResult((ScriptArg *)&command->x, prop->model->rotation.x);
+-        Script_StoreFloatResult((ScriptArg *)&command->y, prop->model->rotation.y);
+-        Script_StoreFloatResult((ScriptArg *)&command->z, prop->model->rotation.z);
++        Script_StoreFloatResult((ScriptArg *)&command->x, MAP_RECORD_MODEL(prop)->rotation.x);
++        Script_StoreFloatResult((ScriptArg *)&command->y, MAP_RECORD_MODEL(prop)->rotation.y);
++        Script_StoreFloatResult((ScriptArg *)&command->z, MAP_RECORD_MODEL(prop)->rotation.z);
+     }
+     command->active = 0;
+ }
+@@ -1039,8 +1042,7 @@ void ScriptCmd_SetMapFog(ScriptFogCommand *command) {
+     blue = command->blue.value;
+     if (block_index < 0x20) {
+         span = far - near;
+-        // match: the block's offset is added to the address as a number
+-        block = (MapFogBlockValues *)((block_index << 5) + (u32)slot->fog_blocks);
++        block = (MapFogBlockValues *)((char *)slot->fog_blocks + (block_index << 5));
+         block->unk10 = (s64)((blue << 16) + (green << 8) + red);
+         block->unk00 = block->unk04 = 0.0f;
+         block->unk0C = far * near * (far_value - near_value) / span;
+@@ -1057,8 +1059,7 @@ void ScriptCmd_SetMapLight(ScriptLightCommand *command) {
+     MapLightBlockLights *lights;
+ 
+     if ((u32)command->block.value < 0x20 && command->light.value >= 0 && command->light.value < 3) {
+-        // match: the block's offset is added to the address as a number; indexing the blocks swaps two registers
+-        lights = (MapLightBlockLights *)(command->block.value * sizeof(MapLightBlockLights) + (u32)slot->light_blocks);
++        lights = (MapLightBlockLights *)((char *)slot->light_blocks + command->block.value * sizeof(MapLightBlockLights));
+         lights->directions[0][command->light.value] = command->dir_x.value;
+         lights->directions[1][command->light.value] = command->dir_y.value;
+         lights->directions[2][command->light.value] = command->dir_z.value;
+@@ -1079,8 +1080,7 @@ void ScriptCmd_SetMapAmbientLight(ScriptColorCommand *command) {
+     slot = &map_slots[current_map_slot];
+     block_index = command->block.value;
+     if (block_index < 0x20) {
+-        // match: the block's offset is added to the address as a number
+-        lights = (MapLightBlockLights *)((block_index << 7) + (u32)slot->light_blocks);
++        lights = (MapLightBlockLights *)((char *)slot->light_blocks + (block_index << 7));
+         lights->colors[3].x = (f32)command->red.value / 255.0f;
+         lights->colors[3].y = (f32)command->green.value / 255.0f;
+         lights->colors[3].z = (f32)command->blue.value / 255.0f;
+@@ -1120,7 +1120,7 @@ void ScriptCmd_PlaySoundAtPoint(ScriptPointSoundCommand *command) {
+ void ScriptCmd_PlayVoiceSoundAt(ScriptVoiceSoundCommand *command) {
+     Vector4Arg position = { command->x.value, command->y.value, command->z.value, 1.0f };
+ 
+-    Sound_StartTaggedAt(command->sound.value, command->voice.value, 0, command->volume.value, position);
++    Sound_StartTaggedAt(command->sound.value, command->voice.value, 0, command->volume.value, &position);
+     command->active = 0;
+ }
+ 
+@@ -1129,7 +1129,7 @@ void ScriptCmd_PlayVoiceSoundAt(ScriptVoiceSoundCommand *command) {
+ void ScriptCmd_PlayVoiceSoundAtWithMode(ScriptVoiceSoundModeCommand *command) {
+     Vector4Arg position = { command->x.value, command->y.value, command->z.value, 1.0f };
+ 
+-    Sound_StartTaggedAt(command->sound.value, command->voice.value, command->mode.value, command->volume.value, position);
++    Sound_StartTaggedAt(command->sound.value, command->voice.value, command->mode.value, command->volume.value, &position);
+     command->active = 0;
+ }
+ 

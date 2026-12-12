@@ -1,0 +1,1776 @@
+diff --git a/src/game/core/display.c b/src/game/core/display.c
+index 4d4e9413041a24660d7709bb6101b57d304247b6..0942a37d80ba0a5f78030dadfff8160adfa0554e 100644
+--- a/src/game/core/display.c
++++ b/src/game/core/display.c
+@@ -5,6 +5,12 @@
+ #include "gfx/gs.h"
+ #include "core/memory.h"
+ #include "core/timer.h"
++#include <stdio.h>
++#include <eekernel.h>
++#include <libgraph.h>
++#include <libvu0.h>
++#include <sifdev.h>
++#include <sifrpc.h>
+ 
+ extern char ioprp_image_path[];         /* "cdrom0:\IOPRP224.IMG;1" */
+ /* the paths of the nine IOP modules, "cdrom0:\IOP\SIO2MAN.IRX;1" and so on */
+@@ -21,25 +27,14 @@ extern char empty_module_args[];        /* "": no module arguments */
+ extern char vector4_print_format[];     /* "(%f,%f,%f,%f)\n" */
+ static char menu_heap_area[0x200000];   /* 0x1BFAF80 the area the menus' heap (menu_heap) lies in */
+ extern ClockControl D_00432820;
+-extern s32 menu_heap;
++extern sptr menu_heap;
+ extern GsDoubleBuffer game_dbuff;           /* the game's frame buffers, drawn through GS context 1 */
+ extern GsDoubleBuffer game_dbuff_context2;  /* the same frame buffers, drawn through GS context 2 */
+ extern int context1_buffer_half;              /* the half of the first double buffer in use; each swap flips it */
+ extern int context2_buffer_half;              /* the same for the second */
+ extern int vsync_even_field;        /* TRUE when the last vsync was of field 0 */
+ 
+-void sceSifInitRpc(int);
+ void File_InitDrive(void);
+-int sceSifRebootIop(const char *);
+-int sceSifSyncIop(void);
+-void sceFsReset(void);
+-int sceSifLoadModule(const char *, int, const char *);
+-int printf(const char *, ...);
+-void sceVu0UnitMatrix(f32 (*)[4]);
+-int FlushCache(int);
+-int sceGsSetHalfOffset(void *, int, int, s16);
+-int sceGsSwapDBuff(void *, int);
+-int sceGsSyncV(int);
+ 
+ 
+ /* Reboots the IOP with IOPRP224.IMG and loads the nine IOP modules (pad, memory card, sound and file I/O). */
+@@ -87,7 +82,7 @@ void System_InitMemory(void) {
+     D_00432820.unk209 = 0;
+     D_00432820.unk20A = 0;
+     D_00432820.unk20B = 2;
+-    menu_heap = (s32)menu_heap_area;
++    menu_heap = (sptr)menu_heap_area;
+ }
+ 
+ /* Empty. */
+diff --git a/src/game/core/file.c b/src/game/core/file.c
+index a9a32348cbb0e5c54e25ca61588ad9ae84e832bb..aaadb23861d9ae91d0b922ce01eb1608d1dd399a 100644
+--- a/src/game/core/file.c
++++ b/src/game/core/file.c
+@@ -1,14 +1,14 @@
+ /* The KF4.DAT file layer: one packed archive read through two file slots, or loose files under \DATA\. */
+ #include "core/file.h"
+-
+-int sceCdInit(int);
+-int sceCdMmode(int);
++#include "port/mod_combat_overhaul.h"
+ 
+ // match: core/file.h declares these, so a plain definition would go to COMMON
+ static u8 D_004475C8[0x38] __attribute__((section(".bss"))) = { 0 }; /* 0x4475C8 */
+ KFFile file_slots[2] __attribute__((section(".bss"))) = { 0 };       /* 0x447600 the two file slots */
+ static u8 D_00447658[0x28] __attribute__((section(".bss"))) = { 0 }; /* 0x447658 */
+ char archive_toc[0x20000] __attribute__((section(".bss"))) = { 0 };   /* 0x447680 the KF4.DAT table of contents, read whole */
++static const u8 *slot_override_data[2] = { 0 };
++static int slot_override_offset[2] = { 0 };
+ 
+ /* Starts the disc drive in DVD mode. */
+ void File_InitDrive(void) {
+@@ -22,8 +22,8 @@ void File_LoadArchiveToc(void) {
+     int file;
+ 
+     memset(file_slots, 0, sizeof(file_slots));
+-    D_00447000[1] = (int)archive_toc;
+-    D_00447000[2] = (int)(archive_toc + 0x40);
++    D_00447000[1] = (sptr)archive_toc;
++    D_00447000[2] = (sptr)(archive_toc + 0x40);
+     file = File_Open("KF4.DAT", 0, 0);
+     File_Read(file, archive_toc, 0x20000);
+     ((KFDirHeader *)D_00447000[1])->lsn = file_slots[file].start;
+@@ -78,12 +78,26 @@ int KF_File_Open(char *name, int nowait, int pack, int unused) {
+     }
+     opened = &file_slots[slot];
+     if (pack == 1) {
++        const void *ov_data = NULL;
++        int ov_size = 0;
++
+         strcpy(path, name);
+         for (cursor = path; *cursor != 0; cursor++) {
+             if (*cursor == '\\') {
+                 *cursor = '/';
+             }
+         }
++        if (ModCombat_GetFileOverride(path, &ov_data, &ov_size)) {
++            slot_override_data[slot] = (const u8 *)ov_data;
++            slot_override_offset[slot] = 0;
++            opened->nowait = nowait;
++            opened->active = 1;
++            opened->start = opened->cur = 0;
++            opened->size = opened->remain = ov_size;
++            return slot;
++        }
++        slot_override_data[slot] = NULL;
++        slot_override_offset[slot] = 0;
+         entry = (KFDirEntry *)D_00447000[2];
+         for (i = 0; i < ((KFDirHeader *)D_00447000[1])->count; i++, entry++) {
+             if (strcasecmp(path, entry->name) == 0) {
+@@ -126,6 +140,8 @@ int File_Close(int file) {
+         return -1;
+     }
+     File_Sync(file, 0);
++    slot_override_data[file] = NULL;
++    slot_override_offset[file] = 0;
+     file_slots[file].active = 0;
+     file_slots[file].start = 0;
+     file_slots[file].cur = 0;
+@@ -172,6 +188,15 @@ int File_Read(int file, void *buf, int size) {
+             size = opened->remain;
+         }
+     }
++    if (slot_override_data[file] != NULL) {
++        memcpy(buf, slot_override_data[file] + slot_override_offset[file], (size_t)size);
++        slot_override_offset[file] += size;
++        opened->pending = 0;
++        if (opened->size != 0) {
++            opened->remain -= size;
++        }
++        return size;
++    }
+     sectors = (size + 0x7FF) / 0x800;
+     memset(&mode, 0, sizeof(mode));
+     mode.trycount = 0;
+@@ -183,7 +208,8 @@ int File_Read(int file, void *buf, int size) {
+     opened->pend_sectors = sectors;
+     opened->pend_buf = buf;
+     opened->pend_mode = mode;
+-    while (sceCdRead(opened->cur, sectors, buf, &mode) == 0) {
++    /* PC: the PS2 wrote the last sector whole, up to 0x7FF bytes past size (libcdvd.h) */
++    while (port_cd_read_bytes(opened->cur, sectors, buf, size, &mode) == 0) {
+     }
+     opened->cur += sectors;
+     if (opened->nowait == 0) {
+diff --git a/src/game/core/file.h b/src/game/core/file.h
+index 776b6fcf38c121adb61b5bd7f71f66cf3e2e5f53..0fc207406cb0572d27c8b6336329bc88720a1915 100644
+--- a/src/game/core/file.h
++++ b/src/game/core/file.h
+@@ -5,21 +5,10 @@
+ #define KF_FILE_H
+ 
+ #include "common.h"
+-
+-typedef struct {
+-    u8 trycount;
+-    u8 spindlctrl;
+-    u8 datapattern;
+-    u8 pad;
+-} sceCdRMode;
+-
+-typedef struct {
+-    u32 lsn;
+-    u32 size;
+-    char name[16];
+-    u8 date[8];
+-    u32 flag;
+-} sceCdlFILE;
++#include <stdio.h>
++#include <string.h>
++#include <strings.h>
++#include <libcdvd.h>
+ 
+ /* one open file */
+ typedef struct {
+@@ -38,22 +27,28 @@ typedef struct {
+ } KFFile;
+ 
+ /* a KF4.DAT member */
++/* overlay: an entry of the KF4.DAT table of contents (archive_toc, read from disc) */
+ typedef struct {
+     char name[0x34];
+     u32 size;
+     int unk38;
+     u32 offset;    /* bytes from the start of KF4.DAT */
+ } KFDirEntry;
++LAYOUT_SIZE(KFDirEntry, 0x40);
++LAYOUT_OFFSET(KFDirEntry, offset, 0x3C);
+ 
++/* overlay: the header of the KF4.DAT table of contents (archive_toc, read from disc) */
+ typedef struct {
+     int unk0;
+     u32 count;
+     int lsn;                /* first sector of KF4.DAT */
+     char pad[0x34];
+ } KFDirHeader;
++LAYOUT_SIZE(KFDirHeader, 0x40);
++LAYOUT_OFFSET(KFDirHeader, lsn, 0x8);
+ 
+ extern int file_layer_locked;   /* file layer locked */
+-extern int D_00447000[2];       /* [1] the KF4.DAT header, [2] its entries, [3] the fade direction (core/game.c); 8 bytes keeps it $gp-relative */
++extern sptr D_00447000[4];      /* [1] the KF4.DAT header, [2] its entries, [3] the fade direction (core/game.c) */
+ extern KFFile file_slots[2];
+ extern char archive_toc[];       /* the KF4.DAT table of contents */
+ 
+@@ -63,16 +58,4 @@ int File_Read(int fd, void *buf, int size);
+ int File_Sync(int fd, int mode);
+ int File_Open(char *name, int nowait, int pack);
+ 
+-int printf(const char *, ...);
+-int puts(const char *);
+-char *strcpy(char *, const char *);
+-char *strcat(char *, const char *);
+-int strcasecmp(const char *, const char *);
+-void *memset(void *, int, u32);
+-int sceCdSearchFile(sceCdlFILE *, const char *);
+-int sceCdRead(int lsn, int sectors, void *buf, sceCdRMode *mode);
+-int sceCdSeek(int lsn);
+-int sceCdSync(int mode);
+-int sceCdGetError(void);
+-
+ #endif
+diff --git a/src/game/core/game.c b/src/game/core/game.c
+index d4e2e54d6aa8e85e295a7f7cd6ad2dc89aa8bb46..e2d82baaf454d2c0f2c381e2bac836fb7f3b15fd 100644
+--- a/src/game/core/game.c
++++ b/src/game/core/game.c
+@@ -1,6 +1,7 @@
+ /* The game module: new-game state, event flags, the save image, the screen fade and GS screen effects. */
+ #include "core/file.h"
+ #include "core/game.h"
++#include "sound/sound.h"
+ #include "input/pad.h"
+ #include "map_object/map_object.h"
+ #include "player/player.h"
+@@ -10,6 +11,13 @@
+ #include "libvu0.h"
+ #include "ui/menu_screens.h"
+ #include "ui/message.h"
++#include "port/mod_combat_overhaul.h"
++#include "port/quick_slots.h"
++#include "port/bestiary.h"
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++#include <libvu0.h>
+ 
+ extern u8 game_options[0x10];             /* the options (Game_SetDefaultOptions sets their defaults) */
+ extern u8 map_script_flags[0x2000];
+@@ -36,7 +44,7 @@ extern DefinitionByteSet trade_stock_3;
+ extern DefinitionByteSet trade_stock_4;
+ extern DefinitionByteSet trade_stock_5;
+ extern u8 save_image[0x20000];          /* the save image */
+-extern char sound_load_queue[0x28];
++extern SoundLoadQueue sound_load_queue;
+ extern MapSlot map_slots[];
+ extern const DefinitionByteSet initial_trade_stock_1;
+ extern const DefinitionByteSet initial_trade_stock_2;
+@@ -56,13 +64,10 @@ extern char current_play_time[8];
+ extern int fade_frames_left;                  /* frames of the fade left */
+ extern int fade_frames;                  /* frames the fade takes */
+ 
+-void *memcpy(void *, const void *, u32);
+-void GsDraw_FillScreen(int, int, int, int, int);
++void GsDraw_FillScreen(int, int, int, int, s64);
+ extern int haze_layer_depths[8];               /* the screen depth of each haze layer */
+ extern u32 haze_layer_distances[8];               /* the distances of the haze layers, nearest last */
+-extern float view_ray_status[];
+-extern float view_ray_previous_direction[];
+-extern float view_ray_length[];
++extern EventRunner view_ray_status;
+ extern sceVu0FMATRIX identity_matrix;
+ extern sceVu0FMATRIX world_view_matrix;
+ extern sceVu0FMATRIX world_screen_matrix;
+@@ -82,11 +87,11 @@ static int wobble_grid_previous[8][11][2];     /* 0x467C00 the points of the fra
+ static float wobble_grid_forces[8][11][2];   /* 0x467EC0 the force on each point */
+ static int fade_color[3];            /* 0x468180 the fade colour */
+ 
+-float sqrtf(float);
+-int rand(void);
+ u32 fptoui(float);
+-void sceVu0TransMatrix(void *, void *, void *);
+-void sceVu0ViewScreenMatrix(void *, float, float, float, float, float, float, float, float, float);
++int NativeDraw_Fade(int, int, int, int); /* PC: --native-draw passes (game/native_draw/nd_passes.c) */
++int NativeDraw_ViewShift(const void *, int); /* PC: */
++int NativeDraw_WobbleGrid(int (*)[11][2], int (*)[11][2], float, int, int, int, int); /* PC: */
++void NativeDraw_PassEnd(void); /* PC: */
+ void Vu0_LoadMatrix(void *);
+ void Vu0_ProjectToScreen(int *, void *);
+ void Vector_MultiplyComponents(float *, float *, float *);
+@@ -162,7 +167,7 @@ void Game_ResetProgress(void) {
+     memset(spell_experience, 0, sizeof(spell_experience));
+     memset(spell_levels, 0, sizeof(spell_levels));
+     Menu_ClearKeyItems();
+-    memset(sound_load_queue, 0, sizeof(sound_load_queue));
++    memset(&sound_load_queue, 0, sizeof(sound_load_queue));
+ }
+ 
+ /* marks what the player has equipped as found and tidies the spell tables */
+@@ -262,6 +267,9 @@ void Game_NormalizeStartState(void) {
+     }
+     player_state.hp_now = player_state.hp_base;
+     player_state.mp_now = player_state.mp_base;
++    ModCombat_EnsureStartingItems();
++    QuickSlots_OnNewGame();
++    Bestiary_OnNewGame();
+ }
+ 
+ /* one of the 128 flags in map_visited_flags */
+@@ -659,7 +667,7 @@ void Game_WriteSaveImage(void) {
+     memcpy(save_cursor, &bit_byte, 1);
+     save_cursor++;
+ 
+-    used = save_cursor - save_image;
++    used = (s32)(save_cursor - save_image);
+     size = (u32)(used + 0x7F) / 128 * 128;
+     table = save_cursor + (size - used);
+     *(int *)(save_image + 4) = size; // match: the header word is stored straight into the buffer
+@@ -780,6 +788,9 @@ void Game_ReadSaveImage(void) {
+             }
+         }
+     }
++    ModCombat_EnsureStartingItems();
++    QuickSlots_OnSaveLoaded();
++    Bestiary_OnSaveLoaded();
+ }
+ 
+ /* checks the save image: the magic word and a byte sum per 128-byte block */
+@@ -868,14 +879,17 @@ void Game_DrawFade(void) {
+         return;
+     }
+     if (alpha > 0) {
++        if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_Fade(fade_color[0], fade_color[1], fade_color[2], alpha)) { /* PC: --native-draw (game/native_draw/) */
+         Packet_BeginGsRegisters();
+         Packet_AddGsRegister(GS_REG_TEST_1, 0x30000);
+-        Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118L);
++        Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118LL);
+         Packet_EndGsRegisters();
+         GsDraw_FillScreen(fade_color[0], fade_color[1], fade_color[2], alpha, 0x44);
+         Packet_BeginGsRegisters();
+         Packet_AddGsRegister(GS_REG_ZBUF_1, 0xA000118);
+         Packet_EndGsRegisters();
++        }
++        NativeDraw_PassEnd(); /* PC */
+     }
+ }
+ 
+@@ -931,7 +945,7 @@ void Game_DrawHazeLayers(void) {
+         return;
+     }
+     Packet_BeginGsRegisters();
+-    Packet_AddGsRegister(GS_REG_ALPHA_1, 0x80000000A8L);
++    Packet_AddGsRegister(GS_REG_ALPHA_1, 0x80000000A8LL);
+     Packet_AddGsRegister(GS_REG_TEST_1, 0x51001);
+     Packet_AddGsRegister(GS_REG_CLAMP_1, 5);
+     Packet_EndGsRegisters();
+@@ -946,12 +960,12 @@ void Game_DrawHazeLayers(void) {
+         *cursor++ = 0;
+         *cursor++ = 0;
+         *cursor++ = 0x6C09C000;
+-        *(u64 *)cursor = 0x80AF400000008001L;
++        *(u64 *)cursor = 0x80AF400000008001LL;
+         cursor += 2;
+-        *(u64 *)cursor = 0x513513EEL;
++        *(u64 *)cursor = 0x513513EELL;
+         cursor += 2;
+         texture_height_log2 = 9;
+-        tex0_low = texture_base | 0x28028000L;
++        tex0_low = texture_base | 0x28028000LL;
+         *(u64 *)cursor = tex0_low | ((u64)texture_height_log2 << 30);
+         cursor += 2;
+         *cursor++ = 6;
+@@ -1010,14 +1024,14 @@ void Game_DrawHazeLayersShifted(void) {
+         texture_base = 0;
+     }
+     Packet_BeginGsRegisters();
+-    Packet_AddGsRegister(GS_REG_ALPHA_1, 0x80000000a8L);
++    Packet_AddGsRegister(GS_REG_ALPHA_1, 0x80000000a8LL);
+     Packet_AddGsRegister(GS_REG_TEST_1, 0x51001);
+     Packet_AddGsRegister(GS_REG_CLAMP_1, 5);
+     Packet_EndGsRegisters();
+     texture_height_log2 = 9;
+-    tex0_low = texture_base | 0x28028000L;
++    tex0_low = texture_base | 0x28028000LL;
+     sprite.tex0 = tex0_low | ((u64)texture_height_log2 << 30);
+-    sprite.unk08 = 0x60L;
++    sprite.unk08 = 0x60LL;
+     sprite.prim = 0x156;
+     sprite.rgba[0] = 0x80;
+     sprite.rgba[1] = 0x80;
+@@ -1073,7 +1087,7 @@ void Game_DrawDepthTestSprite(void) {
+         printf(z_value_format, depth_test_sprite_z);
+     }
+     Packet_BeginGsRegisters();
+-    Packet_AddGsRegister(GS_REG_ALPHA_1, 0x80000000A8L);
++    Packet_AddGsRegister(GS_REG_ALPHA_1, 0x80000000A8LL);
+     Packet_AddGsRegister(GS_REG_TEST_1, 0x51001);
+     Packet_AddGsRegister(GS_REG_CLAMP_1, 5);
+     Packet_EndGsRegisters();
+@@ -1087,12 +1101,12 @@ void Game_DrawDepthTestSprite(void) {
+     *cursor++ = 0;
+     *cursor++ = 0;
+     *cursor++ = 0x6C09C000;
+-    *(u64 *)cursor = 0x80AF400000008001L;
++    *(u64 *)cursor = 0x80AF400000008001LL;
+     cursor += 2;
+-    *(u64 *)cursor = 0x513513EEL;
++    *(u64 *)cursor = 0x513513EELL;
+     cursor += 2;
+     texture_height_log2 = 9;
+-    tex0_low = texture_base | 0x28028000L;
++    tex0_low = texture_base | 0x28028000LL;
+     *(u64 *)cursor = tex0_low | ((u64)texture_height_log2 << 30);
+     cursor += 2;
+     *cursor++ = 6;
+@@ -1150,13 +1164,13 @@ void Game_BlendScreenOffsetDown(void) {
+     }
+     Packet_BeginGsRegisters();
+     remaining = 9;
+-    Packet_AddGsRegister(GS_REG_TEXFLUSH, 0xffffffffL);
++    Packet_AddGsRegister(GS_REG_TEXFLUSH, 0xffffffffLL);
+     Packet_AddGsRegister(GS_REG_ALPHA_1, 0x44);
+     Packet_AddGsRegister(GS_REG_TEST_1, 0x30000);
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10a000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10a000118LL);
+     Packet_EndGsRegisters();
+     texture_height_log2 = 9;
+-    tex0_low = texture_base | 0x28028000L;
++    tex0_low = texture_base | 0x28028000LL;
+     sprite.unk08 = 0;
+     sprite.tex0 = tex0_low | ((u64)texture_height_log2 << 30);
+     sprite.rgba[0] = 0x80;
+@@ -1174,17 +1188,25 @@ void Game_BlendScreenOffsetDown(void) {
+     sprite.corner[0].z = 0xFFFFFFFF;
+     sprite.corner[0].texel_x = 0x400;
+     sprite.corner[0].texel_y = 0x1c00;
+-    do {
+-        remaining--;
+-        GsDraw_QueueTexturedSprite(&sprite);
+-        sprite.corner[0].x += 0x400;
+-        sprite.corner[1].x += 0x400;
+-        sprite.corner[0].texel_x += 0x400;
+-        sprite.corner[1].texel_x += 0x400;
+-    } while (remaining >= 0);
++    /* PC: this is a flicker filter (every map, every frame: Map_ResetGameState sets bit42): each row
++       half itself and half the row above, so that a line one row thin is in both fields of an
++       interlaced TV and does not flicker at 30 Hz between them. A PC screen shows every row at once, and
++       there it only blurs the picture up and down. The strips are drawn only with --flicker-filter
++       (port_flicker_filter()); the registers above and below are written either way, so what is drawn
++       after is drawn as before */
++    if (port_flicker_filter()) {
++        do {
++            remaining--;
++            GsDraw_QueueTexturedSprite(&sprite);
++            sprite.corner[0].x += 0x400;
++            sprite.corner[1].x += 0x400;
++            sprite.corner[0].texel_x += 0x400;
++            sprite.corner[1].texel_x += 0x400;
++        } while (remaining >= 0);
++    }
+ 
+     Packet_BeginGsRegisters();
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xa000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xa000118LL);
+     Packet_EndGsRegisters();
+ }
+ 
+@@ -1202,14 +1224,14 @@ void Game_BlendScreenOffsetUpDown(void) {
+     }
+     Packet_BeginGsRegisters();
+     remaining = 9;
+-    Packet_AddGsRegister(GS_REG_TEXFLUSH, 0xffffffffL);
++    Packet_AddGsRegister(GS_REG_TEXFLUSH, 0xffffffffLL);
+     Packet_AddGsRegister(GS_REG_ALPHA_1, 0x44);
+     Packet_AddGsRegister(GS_REG_TEST_1, 0x30000);
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10a000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10a000118LL);
+     Packet_EndGsRegisters();
+ 
+     texture_height_log2 = 9;
+-    tex0_low = texture_base | 0x28028000L;
++    tex0_low = texture_base | 0x28028000LL;
+     sprite.unk08 = 0;
+     sprite.tex0 = tex0_low | ((u64)texture_height_log2 << 30);
+     sprite.rgba[0] = 0x80;
+@@ -1228,14 +1250,18 @@ void Game_BlendScreenOffsetUpDown(void) {
+     sprite.corner[0].texel_x = 0x400;
+     sprite.corner[0].texel_y = 0x1c00;
+ 
+-    do {
+-        remaining--;
+-        GsDraw_QueueTexturedSprite(&sprite);
+-        sprite.corner[0].x += 0x400;
+-        sprite.corner[1].x += 0x400;
+-        sprite.corner[0].texel_x += 0x400;
+-        sprite.corner[1].texel_x += 0x400;
+-    } while (remaining >= 0);
++    /* PC: the stronger flicker filter (nothing sets bit43; Game_BlendScreenOffsetDown says why), drawn
++       only with --flicker-filter, its registers written either way */
++    if (port_flicker_filter()) {
++        do {
++            remaining--;
++            GsDraw_QueueTexturedSprite(&sprite);
++            sprite.corner[0].x += 0x400;
++            sprite.corner[1].x += 0x400;
++            sprite.corner[0].texel_x += 0x400;
++            sprite.corner[1].texel_x += 0x400;
++        } while (remaining >= 0);
++    }
+ 
+     sprite.corner[1].x = 0x7000;
+     remaining = 9;
+@@ -1246,17 +1272,20 @@ void Game_BlendScreenOffsetUpDown(void) {
+     sprite.corner[1].texel_y = 0x1c00;
+     sprite.corner[0].texel_x = 0;
+     sprite.corner[0].texel_y = 0;
+-    do {
+-        remaining--;
+-        GsDraw_QueueTexturedSprite(&sprite);
+-        sprite.corner[0].x += 0x400;
+-        sprite.corner[1].x += 0x400;
+-        sprite.corner[0].texel_x += 0x400;
+-        sprite.corner[1].texel_x += 0x400;
+-    } while (remaining >= 0);
++    /* PC: (--flicker-filter, as above) */
++    if (port_flicker_filter()) {
++        do {
++            remaining--;
++            GsDraw_QueueTexturedSprite(&sprite);
++            sprite.corner[0].x += 0x400;
++            sprite.corner[1].x += 0x400;
++            sprite.corner[0].texel_x += 0x400;
++            sprite.corner[1].texel_x += 0x400;
++        } while (remaining >= 0);
++    }
+ 
+     Packet_BeginGsRegisters();
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xa000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xa000118LL);
+     Packet_EndGsRegisters();
+ }
+ 
+@@ -1289,12 +1318,12 @@ void Game_BlendPreviousFrame(int alpha) {
+     *cursor++ = 0;
+     *cursor++ = 0;
+     *cursor++ = 0x6C09C000;
+-    *(u64 *)cursor = 0x80AF400000008001L;
++    *(u64 *)cursor = 0x80AF400000008001LL;
+     cursor += 2;
+-    *(u64 *)cursor = 0x513513EEL;
++    *(u64 *)cursor = 0x513513EELL;
+     cursor += 2;
+     texture_height_log2 = 9;
+-    tex0_low = texture_base | 0x28028000L;
++    tex0_low = texture_base | 0x28028000LL;
+     *(u64 *)cursor = tex0_low | ((u64)texture_height_log2 << 30);
+     cursor += 2;
+     *cursor++ = 6;
+@@ -1319,8 +1348,8 @@ void Game_BlendPreviousFrame(int alpha) {
+     *cursor++ = 0;
+     *(Uint128 *)cursor = *(Uint128 *)vertex_color;
+     cursor += 4;
+-    *cursor++ = (screen_rect.right << 4) + 0x6BF8;
+-    *cursor++ = (screen_rect.bottom << 4) + 0x71F8;
++    *cursor++ = (screen_rect.right << 4) + 0x6C00;
++    *cursor++ = (screen_rect.bottom << 4) + 0x7200;
+     *cursor++ = 0xFFFFFFFF;
+     *cursor++ = 0;
+     *cursor++ = 0;
+@@ -1364,12 +1393,12 @@ void Game_BlendPreviousFrameZoomed(int alpha) {
+     *cursor++ = 0;
+     *cursor++ = 0;
+     *cursor++ = 0x6C09C000;
+-    *(u64 *)cursor = 0x80AF400000008001L;
++    *(u64 *)cursor = 0x80AF400000008001LL;
+     cursor += 2;
+-    *(u64 *)cursor = 0x513513EEL;
++    *(u64 *)cursor = 0x513513EELL;
+     cursor += 2;
+     texture_height_log2 = 9;
+-    tex0_low = texture_base | 0x28028000L;
++    tex0_low = texture_base | 0x28028000LL;
+     *(u64 *)cursor = tex0_low | ((u64)texture_height_log2 << 30);
+     cursor += 2;
+     *cursor++ = 6;
+@@ -1415,7 +1444,7 @@ void Game_BlendPreviousFrameZoomed(int alpha) {
+ void Game_ShiftScreenByViewTurn(void) {
+     float view_matrix[16];
+     float scaled_vector[4];
+-    int screen_xy[2];
++    int screen_xy[4]; /* PC: [2]; Vu0_ProjectToScreen stores a quadword (retail's frame had padding there) */
+     GsSpritePacket sprite_packet;
+     GsSpritePacket *strip_packet;
+     int texture_base;
+@@ -1427,14 +1456,14 @@ void Game_ShiftScreenByViewTurn(void) {
+     Packet_BeginGsRegisters();
+     Packet_AddGsRegister(GS_REG_ALPHA_1, 10);
+     Packet_AddGsRegister(GS_REG_TEST_1, 0x30000);
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118LL);
+     Packet_AddGsRegister(GS_REG_SCANMSK, 3);
+     Packet_EndGsRegisters();
+ 
+     sceVu0MulMatrix(view_matrix, world_screen_matrix, identity_matrix);
+     Vu0_LoadMatrix(view_matrix);
+-    Vector_Scale(scaled_vector, view_ray_previous_direction, 1000.0f);
+-    Vector_Add(scaled_vector, scaled_vector, view_ray_previous_direction - 4);
++    Vector_Scale(scaled_vector, view_ray_status.prev_view_direction, 1000.0f);
++    Vector_Add(scaled_vector, scaled_vector, view_ray_status.prev_view_origin);
+     scaled_vector[3] = 1.0f;
+     Vu0_ProjectToScreen(screen_xy, scaled_vector);
+ 
+@@ -1458,13 +1487,13 @@ void Game_ShiftScreenByViewTurn(void) {
+     } else if (offset_y < -0x80) {
+         offset_y = -0x80;
+     }
+-    if (view_ray_length[0] < 125.0f) {
++    if (view_ray_status.view_distance < 125.0f) {
+         offset_y = 0;
+     }
+ 
+     sprite_packet.prim = 0x116;
+-    sprite_packet.tex0 = 0x28028000L | texture_base;
+-    sprite_packet.tex0 |= 0xA400L << 20;
++    sprite_packet.tex0 = 0x28028000LL | texture_base;
++    sprite_packet.tex0 |= 0xA400LL << 20;
+     sprite_packet.unk08 = 0;
+     sprite_packet.rgba[0] = 0x80;
+     sprite_packet.rgba[1] = 0x80;
+@@ -1509,6 +1538,7 @@ void Game_ShiftScreenByViewTurn(void) {
+ 
+     strip_packet = &sprite_packet;
+     strip = 0x13;
++    if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_ViewShift(&sprite_packet, offset_x)) { /* PC: --native-draw (game/native_draw/) */
+     do {
+         strip--;
+         GsDraw_QueueTexturedSprite(strip_packet);
+@@ -1517,10 +1547,12 @@ void Game_ShiftScreenByViewTurn(void) {
+         sprite_packet.corner[0].texel_x += offset_x;
+         sprite_packet.corner[1].texel_x += offset_x;
+     } while (strip >= 0);
++    }
++    NativeDraw_PassEnd(); /* PC */
+ 
+     Packet_BeginGsRegisters();
+     Packet_AddGsRegister(GS_REG_SCANMSK, 0);
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xA000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xA000118LL);
+     Packet_EndGsRegisters();
+ }
+ 
+@@ -1541,27 +1573,27 @@ void Game_ShiftScreenByFocusTurn(void) {
+ 
+     texture_base = 0x1180;
+     if (context1_buffer_half != 0) texture_base = 0;
+-    focus_distance = view_ray_status[18] > 1000.0f ? 1000.0f : view_ray_status[18];
++    focus_distance = view_ray_status.nearest_entity_distance > 1000.0f ? 1000.0f : view_ray_status.nearest_entity_distance;
+     nearest_distance_squared = focus_distance * focus_distance;
+     for (entity = active_entities_head; entity != NULL; entity = entity->next) {
+         if (((int)(entity->flags >> 1) & 1) == 0) continue;
+         if (focus_distance < entity->distance_to_player) continue;
+         Vector_Copy(offset_to_entity, entity->model->position);
+         offset_to_entity[1] -= entity->height * 0.5f;
+-        Vector_Subtract(offset_to_entity, offset_to_entity, view_ray_status);
++        Vector_Subtract(offset_to_entity, offset_to_entity, view_ray_status.view_origin);
+         Vector_MultiplyComponents(scratch_vector, offset_to_entity, offset_to_entity);
+         distance_squared = scratch_vector[0] + scratch_vector[1] + scratch_vector[2];
+         if (nearest_distance_squared < distance_squared) continue;
+         sceVu0Normalize(scratch_vector, offset_to_entity);
+-        if (sceVu0InnerProduct(scratch_vector, view_ray_status + 4) < 0.86602497f) continue; /* about cos 30 degrees */
++        if (sceVu0InnerProduct(scratch_vector, view_ray_status.view_direction) < 0.86602497f) continue; /* about cos 30 degrees */
+         nearest_distance_squared = distance_squared;
+         focus_distance = sqrtf(distance_squared);
+     }
+ 
+     sceVu0MulMatrix(view_matrix, world_screen_matrix, identity_matrix);
+     Vu0_LoadMatrix(view_matrix);
+-    Vector_Scale(scratch_vector, view_ray_status + 12, focus_distance);
+-    Vector_Add(scratch_vector, scratch_vector, view_ray_status + 8);
++    Vector_Scale(scratch_vector, view_ray_status.prev_view_direction, focus_distance);
++    Vector_Add(scratch_vector, scratch_vector, view_ray_status.prev_view_origin);
+     scratch_vector[3] = 1.0f;
+     Vu0_ProjectToScreen(screen_position, scratch_vector);
+ 
+@@ -1578,12 +1610,12 @@ void Game_ShiftScreenByFocusTurn(void) {
+ 
+     Packet_BeginGsRegisters();
+     Packet_AddGsRegister(GS_REG_TEST_1, 0x30000);
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118LL);
+     Packet_AddGsRegister(GS_REG_SCANMSK, 3);
+     Packet_EndGsRegisters();
+ 
+     sprite_packet.prim = 0x116;
+-    tex0_low = texture_base | 0x28028000L;
++    tex0_low = texture_base | 0x28028000LL;
+     sprite_packet.unk08 = 0;
+     sprite_packet.rgba[0] = 0x80;
+     sprite_packet.rgba[1] = 0x80;
+@@ -1632,7 +1664,7 @@ void Game_ShiftScreenByFocusTurn(void) {
+ 
+     Packet_BeginGsRegisters();
+     Packet_AddGsRegister(GS_REG_SCANMSK, 0);
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xA000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xA000118LL);
+     Packet_EndGsRegisters();
+ }
+ 
+@@ -1653,10 +1685,10 @@ void Game_ApplyBrightness(int brightness) {
+     Packet_BeginGsRegisters();
+     Packet_AddGsRegister(GS_REG_ALPHA_1, 10);
+     Packet_AddGsRegister(GS_REG_TEST_1, 0x30000);
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118LL);
+     Packet_EndGsRegisters();
+     sprite.unk08 = 0;
+-    tex0_low = texture_base | 0x28028000L;
++    tex0_low = texture_base | 0x28028000LL;
+     texture_height_log2 = 9;
+     sprite.tex0 = tex0_low | ((u64)texture_height_log2 << 30);
+     sprite.prim = 0x116;
+@@ -1668,7 +1700,7 @@ void Game_ApplyBrightness(int brightness) {
+     sprite.corner[0].y = 0x7200;
+     sprite.corner[1].x = 0x7000;
+     sprite.corner[0].texel_x = 0;
+-    sprite.corner[1].y = 0x8DF8;
++    sprite.corner[1].y = 0x8E00;
+     sprite.corner[0].texel_y = 0;
+     sprite.corner[1].z = 0xFFFFFFFF;
+     sprite.corner[1].texel_x = 0x400;
+@@ -1683,7 +1715,7 @@ void Game_ApplyBrightness(int brightness) {
+     } while (remaining >= 0);
+ 
+     Packet_BeginGsRegisters();
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xA000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xA000118LL);
+     Packet_EndGsRegisters();
+     GsDraw_QueueFlush();
+     GsDraw_QueueTexFlush();
+@@ -1703,10 +1735,10 @@ void Game_TintScreen(int red, int green, int blue) {
+     Packet_BeginGsRegisters();
+     Packet_AddGsRegister(GS_REG_ALPHA_1, 10);
+     Packet_AddGsRegister(GS_REG_TEST_1, 0x30000);
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118LL);
+     Packet_EndGsRegisters();
+ 
+-    sprite_packet.tex0 = (0x28028000L | texture_base) | (0x9000L << 18);
++    sprite_packet.tex0 = (0x28028000LL | texture_base) | (0x9000LL << 18);
+     sprite_packet.unk08 = 0;
+     sprite_packet.prim = 0x116;
+     sprite_packet.rgba[0] = red;
+@@ -1718,7 +1750,7 @@ void Game_TintScreen(int red, int green, int blue) {
+     sprite_packet.corner[1].x = 0x7000;
+     {
+         // match: the bottom y goes through a local of its own
+-        u32 bottom_y = 0x8DF8;
++        u32 bottom_y = 0x8E00;
+         sprite_packet.corner[1].y = bottom_y;
+     }
+     sprite_packet.corner[0].z = 0xFFFFFFFFU;
+@@ -1738,7 +1770,7 @@ void Game_TintScreen(int red, int green, int blue) {
+     } while (remaining >= 0);
+ 
+     Packet_BeginGsRegisters();
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xA000118L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0xA000118LL);
+     Packet_EndGsRegisters();
+     GsDraw_QueueFlush();
+     GsDraw_QueueTexFlush();
+@@ -1803,11 +1835,13 @@ void Game_DrawWobblingScreen(int red, int green, int blue, int alpha, float blen
+     Packet_AddGsRegister(GS_REG_TEXFLUSH, 0xFFFFFFFF);
+     Packet_AddGsRegister(GS_REG_ALPHA_1, 0x44);
+     Packet_AddGsRegister(GS_REG_TEST_1, 0x30000);
+-    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118L);
+-    Packet_AddGsRegister(GS_REG_TEX0_1, 0x26802ABC0L);
++    Packet_AddGsRegister(GS_REG_ZBUF_1, 0x10A000118LL);
++    Packet_AddGsRegister(GS_REG_TEX0_1, 0x26802ABC0LL);
+     Packet_AddGsRegister(GS_REG_TEX1_1, 0);
+     Packet_EndGsRegisters();
+ 
++    if (!port_native_draw(PORT_ND_PASSES) || /* PC: --native-draw (game/native_draw/) */
++        !NativeDraw_WobbleGrid(wobble_grid_points, wobble_grid_origin, blend, red, green, blue, alpha)) {
+     for (i = 0; i < 7; i++) {
+         for (j = 0; j < 10; j++) {
+             packet_start = cursor = Packet_Alloc(0x11);
+@@ -1818,11 +1852,11 @@ void Game_DrawWobblingScreen(int red, int green, int blue, int alpha, float blen
+             *cursor++ = 0;
+             *cursor++ = 0;
+             *cursor++ = 0;
+-            tex0_low = 0xC0AE400000008001L;
++            tex0_low = 0xC0AE400000008001LL;
+             *cursor++ = 0x6C0DC000;
+             *(s64 *)cursor = tex0_low;
+             cursor += 2;
+-            *(s64 *)cursor = 0x513513513513L;
++            *(s64 *)cursor = 0x513513513513LL;
+             cursor += 2;
+             for (k = 0; k < 2; k++) {
+                 for (corner_col = 0; corner_col < 2; corner_col++) {
+@@ -1854,6 +1888,8 @@ void Game_DrawWobblingScreen(int red, int green, int blue, int alpha, float blen
+             Packet_AppendToChain(packet_start, cursor);
+         }
+     }
++    }
++    NativeDraw_PassEnd(); /* PC */
+ 
+     wobble_grid_reset = 0;
+     Packet_BeginGsRegisters();
+diff --git a/src/game/core/game.h b/src/game/core/game.h
+index a865b608d3deba4297c0ebe4440d53c66f45be2f..45d537fddca1082bf211ca65d5a1e5502fb8a53c 100644
+--- a/src/game/core/game.h
++++ b/src/game/core/game.h
+@@ -39,6 +39,7 @@ typedef struct {
+     void *effect_owner;             /* 0x40 the model of the item effect that asked for unk30 = 0xC5F (ItemEffect_StepRequestGameStatus) */
+     int item_use_cooldown;          /* 0x44 counts down to 0; 1 when an item was just used (Player_UseItem) */
+ } GameStatus;
++LAYOUT_OFFSET(GameStatus, magic_to_cast, 0x28); /* the bit-fields before it are the word at 0x24 (GameStatusSplitBits, GameStatusFlagWord) */
+ 
+ /* GameStatus with bits 10 and 11 of the flag word (GameStatus.bits10) apart, as ScriptCmd_ExitMainLoop
+    sets them */
+@@ -114,16 +115,11 @@ typedef struct {
+     void *facing_item;              /* 0x58 the ItemNode (model/model.h) in front of the player, NULL: none (Interact_FindTarget) */
+ } EventRunner;
+ 
+-/* an event MapObject_OpenChestOnSignal hands to MapObject_UpdateClosedChest */
+-typedef struct {
+-    char pad00[0x10];
+-    u32 flags;                      /* 0x10 */
+-} GameEvent;
+ 
+ /* the viewers MapViewer_Run runs, indexed by picked_viewer (ui/map_viewer.c), 0xC bytes each */
+ typedef struct {
+     void (*run)(void);              /* 0x00 loops until the viewer is left */
+-    int locate_player_fn;           /* 0x04 the function that finds the player's marker on the picture */
++    int (*locate_player_fn)(int *x, int *y);   /* 0x04 finds where the player's marker goes on the picture; 0 for the King's Map */
+     int count;                      /* 0x08 the number of pictures; viewer_picture stays below it */
+ } ViewerEntry;
+ 
+@@ -166,7 +162,9 @@ typedef struct {
+ 
+ /* D_00432820: what decides whether GameClock_Tick advances GameClock.ticks */
+ typedef struct {
+-    char pad00[0x208];
++    char pad00[0x100];
++    char script_error_flags[0x0C];  /* 0x100 one flag per SCRIPT_ERROR_ (script/script.c) */
++    char pad10C[0xFC];
+     char unk208;                    /* 0x208 System_InitMemory clears it */
+     char unk209;                    /* 0x209 System_InitMemory clears it */
+     char unk20A;                    /* 0x20A System_InitMemory clears it */
+@@ -280,12 +278,6 @@ typedef struct {
+     int points[8][11][2];
+ } __attribute__((aligned(16))) RippleGrid;
+ 
+-/* a node of the doubly linked list at lying_items */
+-typedef struct ListNode {
+-    char pad00[0x20];
+-    struct ListNode *prev;          /* 0x20 */
+-    struct ListNode *next;          /* 0x24 */
+-} ListNode;
+ 
+ /* pool_slots[32]: a pool of 0x70-byte slots chained into a free list through `next`;
+    pool_slot_free_list holds the head */
+@@ -308,41 +300,46 @@ typedef struct {
+     u64 unk08;                      /* 0x08 */
+ } PoolSlotRegisters;
+ 
+-/* a PoolSlot with tex0 and unk60 as the one member they are copied as */
+-typedef struct {
+-    char pad00[0x58];
+-    PoolSlotRegisters registers;    /* 0x58 */
+-    char pad68[0x08];
+-} PoolSlotRegistersView;
+-
+-#define POOL_SLOT_REGISTERS(slot) (((PoolSlotRegistersView *)(slot))->registers)
+-
+ /* one 0x10-byte record of a RelocEntry, with two file offsets that PoolNodeFile_Relocate turns into pointers */
++/* overlay: a layer record of a node file */
+ typedef struct {
+     char pad00[0x08];
+-    void *unk08;                    /* 0x08 */
+-    void *unk0C;                    /* 0x0C */
++    EEWord unk08;                   /* 0x08 (void *) */
++    EEWord unk0C;                   /* 0x0C (void *) */
+ } RelocLayer;
++LAYOUT_SIZE(RelocLayer, 0x10);
++LAYOUT_OFFSET(RelocLayer, unk08, 0x08);
++LAYOUT_OFFSET(RelocLayer, unk0C, 0x0C);
+ 
+ /* one 0x40-byte entry of a RelocFile */
++/* overlay: an entry of a node file */
+ typedef struct {
+     u16 key_count;                  /* 0x00 */
+     u16 layer_count;                /* 0x02 */
+     u16 slot;                       /* 0x04 the PoolSlot the node poses (PoolNode_Pose) */
+     char pad06[0x2A];
+-    void *keys;                     /* 0x30 the animation keys, 0x80 bytes each */
+-    RelocLayer *layers;             /* 0x34 */
+-    void *child;                    /* 0x38 the child node, posed by this node's slot */
+-    void *sibling;                  /* 0x3C the next sibling node, posed by the parent matrix */
++    EEWord keys;                    /* 0x30 (PoolNodeKey *) the animation keys, 0x80 bytes each; a file offset until PoolNodeFile_Relocate has run */
++    EEWord layers;                  /* 0x34 (RelocLayer *) */
++    EEWord child;                   /* 0x38 (RelocEntry *) the child node, posed by this node's slot */
++    EEWord sibling;                 /* 0x3C (RelocEntry *) the next sibling node, posed by the parent matrix */
+ } RelocEntry;
++LAYOUT_SIZE(RelocEntry, 0x40);
++LAYOUT_OFFSET(RelocEntry, slot, 0x04);
++LAYOUT_OFFSET(RelocEntry, keys, 0x30);
++LAYOUT_OFFSET(RelocEntry, layers, 0x34);
++LAYOUT_OFFSET(RelocEntry, child, 0x38);
++LAYOUT_OFFSET(RelocEntry, sibling, 0x3C);
+ 
+ /* a file whose offsets PoolNodeFile_Relocate turns into pointers: a 0x10-byte header, then the entries */
++/* overlay: a node file */
+ typedef struct {
+     char pad00[0x08];
+     u32 entry_count;                /* 0x08 */
+     char pad0C[0x04];
+     RelocEntry entries[1];          /* 0x10 */
+ } RelocFile;
++LAYOUT_OFFSET(RelocFile, entry_count, 0x08);
++LAYOUT_OFFSET(RelocFile, entries, 0x10);
+ 
+ /* lists of pool slot numbers that PoolSlot_SetGroupParts and PoolSlot_LoadGroup copy whole from read-only data, and
+    their tables of counts */
+@@ -439,18 +436,7 @@ typedef struct {
+     u32 normal_index;               /* 0x1C4 */
+ } PoolDrawScratch;
+ 
+-#define POOL_DRAW_SCRATCH ((PoolDrawScratch *)0x70000000)
+-
+-/* PoolDrawScratch.cursor as a union (PoolPart_DrawTinted advances it through this view once per point) */
+-typedef struct {
+-    char pad000[0x18C];
+-    union {
+-        u32 *words;                 /* 0x18C */
+-        u8 *bytes;
+-    } cursor;
+-} PoolDrawScratchCursorView;
+-
+-#define POOL_DRAW_SCRATCH_CURSOR(scratch) (((PoolDrawScratchCursorView *)(scratch))->cursor)
++#define POOL_DRAW_SCRATCH SPR(PoolDrawScratch *, 0)
+ 
+ /* the two places in GS memory that MenuModel_DrawTinted and MenuModel_Draw pick a palette's from (their local clut_pages) */
+ typedef struct {
+@@ -472,21 +458,27 @@ typedef struct {
+ } PoolNodeKey;
+ 
+ /* one 0x50-byte part of a PoolPartFile */
++/* overlay: a part of a part file (or of PoolPartFile_Expand's copy of one) */
+ typedef struct PoolPart {
+     f32 position[4];                /* 0x00 */
+     f32 rotation[4];                /* 0x10 angles about x, y and z */
+     f32 scale[4];                   /* 0x20 */
+     u16 strip_count;                /* 0x30 */
+     char pad32[0x02];
+-    PoolPartMaterial *material;     /* 0x34 */
++    EEWord material;                /* 0x34 (PoolPartMaterial *) */
+     u16 point_count;                /* 0x38 */
+     char pad3A[0x02];
+-    f32 (*points)[4];               /* 0x3C */
++    EEWord points;                  /* 0x3C (f32 (*)[4]) */
+     u16 normal_count;               /* 0x40 */
+     char pad42[0x02];
+-    f32 (*normals)[4];              /* 0x44 */
++    EEWord normals;                 /* 0x44 (f32 (*)[4]) */
+     char pad48[0x08];
+ } PoolPart;
++LAYOUT_SIZE(PoolPart, 0x50);
++LAYOUT_OFFSET(PoolPart, strip_count, 0x30);
++LAYOUT_OFFSET(PoolPart, material, 0x34);
++LAYOUT_OFFSET(PoolPart, points, 0x3C);
++LAYOUT_OFFSET(PoolPart, normals, 0x44);
+ 
+ /* one 0x10-byte record of a PoolPartFile; the records end records_end_offset bytes into the file, the
+    last one belonging to the last part */
+@@ -498,21 +490,26 @@ typedef struct PoolPartRecord {
+ } PoolPartRecord;
+ 
+ /* a part file as loaded: a 0x10-byte header, then the parts */
++/* overlay: a part file */
+ typedef struct {
+-    PoolPartRecord *records_end;    /* 0x00 the end of its PoolPartRecord array, as an offset from the file's start */
++    s32 records_end;                /* 0x00 the end of its PoolPartRecord array, as an offset from the file's start */
+     char pad04[0x04];
+     u32 part_count;                 /* 0x08 */
+     char pad0C[0x04];
+     PoolPart parts[1];              /* 0x10 */
+ } PoolPartFile;
++LAYOUT_OFFSET(PoolPartFile, part_count, 0x08);
++LAYOUT_OFFSET(PoolPartFile, parts, 0x10);
+ 
+ /* the 0x10 bytes in front of a PoolPartFile's parts, copied as one (PoolPartFile_Expand) */
++/* overlay: the header of a part file */
+ typedef struct {
+-    PoolPartRecord *records_end;    /* 0x00 */
++    s32 records_end;                /* 0x00 */
+     char pad04[0x04];
+     u32 part_count;                 /* 0x08 */
+     char pad0C[0x04];
+ } PoolPartFileHeader;
++LAYOUT_SIZE(PoolPartFileHeader, 0x10);
+ 
+ /* the 0x20 bytes in front of a strip's points as the four words PoolPartFile_Expand copies them as */
+ typedef union {
+diff --git a/src/game/core/game_loop.c b/src/game/core/game_loop.c
+index 4e157dccb6c9fafec8f4f098024e3983189adf2e..936fe3ac7d03429cc36371067372d6a72aec91d0 100644
+--- a/src/game/core/game_loop.c
++++ b/src/game/core/game_loop.c
+@@ -10,6 +10,8 @@
+ #include "effect/effect.h"
+ #include "core/game.h"
+ #include "input/pad.h"
++#include "port/ingame_config.h"
++#include "port/mod_combat_overhaul.h"
+ #include "entity/entity_world.h"
+ #include "ui/hud.h"
+ #include "map/map.h"
+@@ -20,6 +22,12 @@
+ #include "player/magic_ladder.h"
+ #include "ui/menu_screens.h"
+ #include "gfx/packet.h"
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++#include <libgraph.h>
++#include <libvu0.h>
++#include "gfx/gs.h"
+ 
+ void Game_ResetProgress(void);
+ void Player_ResetForNewGame(void);
+@@ -63,9 +71,11 @@ void Sound_Update(void);
+ void Game_StepFade(void);
+ void GameLoop_UpdateCamera(void);
+ void GameLoop_SetCameraMatrices(int, int);
++f32 DrawDistance_FarZ(f32);
+ void GsDraw_QueueVu1Matrix(void *);
+-int GameLoop_DrawFrame(int);
++void GameLoop_DrawFrame(int);
+ void Packet_WaitForSend(void);
++int NativeDraw_TestDmaWait(void); /* PC: KF4_ND_DMA_WAIT, a test (game/native_draw/) */
+ void MapItem_UpdatePickup(void);
+ void Map_RunFreeCamera(void);
+ void GameLoop_OpenRequestedMenu(void);
+@@ -74,7 +84,6 @@ void GameLoop_UpdatePause(void);
+ void Input_StopRumble(void);
+ void Sound_SetBgmVolume(int);
+ void Sound_SetBankVolumes(int);
+-int sceGsSyncV(int);
+ int Sound_BgmLoadCanYield(void);
+ void File_CloseAll(void);
+ void Wobble_AdvanceSines(void);
+@@ -102,33 +111,21 @@ void Game_BlendScreenOffsetDown(void);
+ void Game_BlendScreenOffsetUpDown(void);
+ void Game_BlendPreviousFrame(int);
+ void Game_ShiftScreenByViewTurn(void);
+-void GsDraw_FillScreen(int, int, int, int, int);
++void GsDraw_FillScreen(int, int, int, int, s64);
+ void Game_TintScreen(int, int, int);
+ void Game_DrawFade(void);
+ void Game_ApplyBrightness(int);
+ void func_001095D8(void);
+ MapRecordInfo *Map_FindRecordAtInSlot(CameraState *, f32, int);
+-int rand(void);
+ float Angle_Wrap(float);
+-void sceVu0CopyMatrix(void *, void *);
+-void sceVu0RotMatrixZ(float *, float *, float);
+-void sceVu0RotMatrixX(float *, float *, float);
+-void sceVu0RotMatrixY(float *, float *, float);
+-void sceVu0ApplyMatrix(float *, int *, float *);
+ void Vector_Copy(void *, void *);
+ void Vector_Scale(float *, float *, float);
+ void Vector_Subtract(void *, void *, void *);
+ void Vector_Add(void *, void *, void *);
+ int Angle_Approach(float *, float, float);
+-float atan2f(float, float);
+-float sqrtf(float);
+-void sceVu0ViewScreenMatrix(void *, float, float, float, float, float, float, float, float, float);
+-void sceVu0TransMatrix(float *, float *, float *);
+-void sceVu0InversMatrix(void *, void *);
+-void sceVu0MulMatrix(void *, void *, void *);
+ void Sound_StopAll(int);
+-int Sound_LoadMapBankStep(int, int);
+-int Sound_LoadEntityBankStep(int, int, int);
++int Sound_LoadMapBankStep(MapSlot *, int);
++int Sound_LoadEntityBankStep(sptr, int, sptr);
+ int Sound_LoadBgm(int, int);
+ void MapLoad_RequestHold(void);
+ int MapLoad_IsHeld(void);
+@@ -145,7 +142,6 @@ void MapViewer_Run(void);
+ void File_Lock(void);
+ void MapLoad_Release(void);
+ void GameLoop_ClearBothBuffers(void);
+-void *memset(void *, int, u32);
+ void Packet_BeginGsRegisters(void);
+ void Packet_AddGsRegister(int, s64);
+ void Packet_EndGsRegisters(void);
+@@ -153,20 +149,39 @@ void GsDraw_QueueTexturedSprite(void *);
+ void PlayTime_Update(void);
+ void Input_PauseRumble(void);
+ void Input_ResumeRumble(void);
++void Quick_PollGame(void); /* PC: quick saves (game/quicksave.c) */
++void Quick_RestoreNeighbour(void); /* PC: */
++void FrameInterp_BeginFrame(void); /* PC: --frame-rate 60 (game/frame_interp.c) */
++void ScreenFx_Frame(void); /* PC: KF4_FX, debugging (game/screen_fx.c) */
++void ScreenFx_Begin(void);
++void ScreenFx_End(void);
++void FrameInterp_MarkCamera(int, int); /* PC: */
++void FrameInterp_EndWorld(void); /* PC: */
++void FrameInterp_BeginArm(void); /* PC: */
++int NativeDraw_Brightness(int); /* PC: --native-draw passes (game/native_draw/nd_passes.c) */
++int NativeDraw_TintScreen(int, int, int); /* PC: */
++int NativeDraw_FillScreen(int, int, int, int, s64); /* PC: */
++int NativeDraw_FlickerFilter(int); /* PC: */
++int NativeDraw_BlendPreviousFrame(int, int); /* PC: */
++int NativeDraw_HazeLayers(void); /* PC: */
+ extern PlayerState player_state;
+ extern int save_loaded;          /* nonzero: a saved game was loaded */
+ extern u8 game_options[0x10];
+-extern PlayTime save_play_time[];   /* the play time in the loaded save (save_image + 8) */
++extern u8 save_image[0x20000];
++#define save_play_time ((PlayTime *)(save_image + 8)) /* the play time in the loaded save */
+ extern SoundLoadQueue sound_load_queue;
+ extern GameStatus game_status;
+ extern MapSlot map_slots[];
+ extern MapLoadState map_load_state;
+ extern u16 pad_state[];
+ extern f32 world_screen_matrix[16];
+-extern s64 game_dbuff_clear_color[];
+-extern s64 game_dbuff_context2_clear_color[];
++extern GsDoubleBuffer game_dbuff;
++#define game_dbuff_clear_color ((s64 *)&game_dbuff.clear0.rgbaq)
++extern GsDoubleBuffer game_dbuff_context2;
++#define game_dbuff_context2_clear_color ((s64 *)&game_dbuff_context2.clear0.rgbaq)
+ extern u32 frame_counter;
+-extern u8 guardians_room_water_purified[];
++extern u8 map_script_flags[0x2000];
++#define guardians_room_water_purified (map_script_flags + 0x8C6) /* map 035 [6] */
+ extern MapDrawStateOverlays map_draw_state;
+ extern int message_dim_alpha;
+ extern int current_map_slot;
+@@ -191,6 +206,7 @@ extern PlayTime current_play_time;
+ void GameLoop_ResetSystems(int arg) {
+     Game_ResetProgress();
+     Player_ResetForNewGame();
++    ModCombat_Reset();
+     Ini_Load(arg);
+     Game_NormalizeStartState();
+     Player_RecomputeStats();
+@@ -237,6 +253,7 @@ void GameLoop_Run(int arg) {
+         save_loaded = 0;
+         PlayTime_Resume(save_play_time[0]);
+         Game_StartFadeIn(0, 0, 0, 0x1E);
++        Quick_RestoreNeighbour(); /* PC: a quick load's neighbouring map (game/quicksave.c) */
+     }
+     map_load_state.flags.raw |= 1;
+     Packet_SwapBuffers();
+@@ -250,6 +267,9 @@ void GameLoop_Run(int arg) {
+         Timer_Restart();
+         if (!(game_status.bit12 && game_status.bit13)) {
+             Packet_SendChain();
++            if (NativeDraw_TestDmaWait()) { /* PC: KF4_ND_DMA_WAIT, a test (game/native_draw/) */
++                Packet_WaitForSend();
++            }
+             Timer_GetTicks();
+             Packet_SwapBuffers();
+             DrawList_Clear();
+@@ -302,11 +322,13 @@ void GameLoop_Run(int arg) {
+         GameLoop_OpenRequestedMenu();
+         MapChange_RunToEnd();
+         GameLoop_UpdatePause();
++        Quick_PollGame(); /* PC: a quick save or load asked for (game/quicksave.c) */
+     }
+-    game_dbuff_clear_color[0] = 0xC000L << 17;
+-    game_dbuff_clear_color[30] = 0xC000L << 17;
+-    game_dbuff_context2_clear_color[0] = 0xC000L << 17;
+-    game_dbuff_context2_clear_color[30] = 0xC000L << 17;
++    ModCombat_Reset();
++    game_dbuff_clear_color[0] = 0xC000LL << 17;
++    game_dbuff_clear_color[30] = 0xC000LL << 17;
++    game_dbuff_context2_clear_color[0] = 0xC000LL << 17;
++    game_dbuff_context2_clear_color[30] = 0xC000LL << 17;
+     Input_StopRumble();
+     Message_CloseBox();
+     Message_ClearNotices();
+@@ -332,13 +354,15 @@ void GameLoop_Run(int arg) {
+ 
+ /* Draws one frame of the game: the world (once, or with a second view first for the modes 1 and 2), the screen
+    tints, the overlays MapDrawState asks for, the fades and the pause shade. */
+-int GameLoop_DrawFrame(int arg) {
++void GameLoop_DrawFrame(int arg) {
+     int tinted = FALSE;
+     f32 tint;
+     int red;
+     int green;
+     int blue;
+ 
++    ScreenFx_Frame(); /* PC: KF4_FX, debugging (game/screen_fx.c) */
++    FrameInterp_BeginFrame(); /* PC: --frame-rate 60 (game/frame_interp.c) */
+     Wobble_AdvanceSines();
+     func_001095D0();
+     GsDraw_ResetDrawTarget();
+@@ -457,6 +481,8 @@ int GameLoop_DrawFrame(int arg) {
+     }
+     GameLoop_SetCameraMatrices(0, 0);
+     GsDraw_QueueVu1Matrix(world_screen_matrix);
++    FrameInterp_EndWorld(); /* PC */
++    ScreenFx_Begin(); /* PC: KF4_FX, debugging (game/screen_fx.c) */
+     if ((s32)(player_state.status_bits >> 39) & 1) {
+         GsDraw_CopyFrame(0x2BC0);
+         tinted = TRUE;
+@@ -473,24 +499,36 @@ int GameLoop_DrawFrame(int arg) {
+     }
+     Player_DrawScreenFade();
+     if (map_draw_state.bit44) {
+-        Game_DrawHazeLayers();
++        if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_HazeLayers()) { /* PC: --native-draw (game/native_draw/) */
++            Game_DrawHazeLayers();
++        }
+     }
+     if (map_draw_state.bit41) {
+         Game_DrawDepthTestSprite();
+     }
+     if (map_draw_state.bit42) {
+-        Game_BlendScreenOffsetDown();
++        if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_FlickerFilter(0)) { /* PC: --native-draw (game/native_draw/) */
++            Game_BlendScreenOffsetDown();
++        }
+     }
+     if (map_draw_state.bit43) {
+-        Game_BlendScreenOffsetUpDown();
++        if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_FlickerFilter(1)) { /* PC: --native-draw (game/native_draw/) */
++            Game_BlendScreenOffsetUpDown();
++        }
+     }
+     if (map_draw_state.bit40) {
+-        Game_BlendPreviousFrame(map_draw_state.previous_frame_alpha);
++        if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_BlendPreviousFrame(0, map_draw_state.previous_frame_alpha)) { /* PC: --native-draw */
++            Game_BlendPreviousFrame(map_draw_state.previous_frame_alpha);
++        }
+     }
+     if (player_state.aim_speed > 0.0f) {
+-        Game_BlendPreviousFrame(0x40);
++        if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_BlendPreviousFrame(1, 0x40)) { /* PC: --native-draw */
++            Game_BlendPreviousFrame(0x40);
++        }
+     }
+-    if (arg != 0 && map_draw_state.bit45) {
++    /* PC: --no-whole-frame keeps it: the frame before, moved by half the turn, drawn over the even
++       lines, a picture between for the other field of an interlaced TV; on a PC screen a comb */
++    if (arg != 0 && map_draw_state.bit45 && !port_whole_frame()) {
+         Game_ShiftScreenByViewTurn();
+     }
+     GsDraw_ClearDepth();
+@@ -498,45 +536,61 @@ int GameLoop_DrawFrame(int arg) {
+         Effect_UploadTextures();
+     }
+     DrawList_Draw(3, 0);
++    FrameInterp_BeginArm(); /* PC: --frame-rate 60 (game/frame_interp.c) */
+     Player_DrawArm();
++    FrameInterp_EndWorld(); /* PC */
+     Player_DrawScreenTints();
+     if ((s32)(player_state.status_bits >> 39) & 1) {
+         if (map_slots[current_map_slot].tag == 0x23 && guardians_room_water_purified[0] == 0) {
+-            GsDraw_FillScreen(0x40, 0x80, 0x40, 0x78, 0x44);
++            if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_FillScreen(0x40, 0x80, 0x40, 0x78, 0x44)) { /* PC: --native-draw */
++                GsDraw_FillScreen(0x40, 0x80, 0x40, 0x78, 0x44);
++            }
+         } else {
+-            Game_TintScreen(0x5E, 0x87, 0x92);
++            if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_TintScreen(0x5E, 0x87, 0x92)) { /* PC: --native-draw */
++                Game_TintScreen(0x5E, 0x87, 0x92);
++            }
+         }
+     }
+     Hud_Draw();
+     if (map_draw_state.screen_fill_alpha > 0) {
+-        // match: the last argument is passed as the 64-bit word
+-        ((void (*)(int, int, int, int, s64))GsDraw_FillScreen)(map_draw_state.screen_fill_red, map_draw_state.screen_fill_green, map_draw_state.screen_fill_blue,
+-                                                             map_draw_state.screen_fill_alpha, map_draw_state.screen_fill_blend);
++        if (!port_native_draw(PORT_ND_PASSES) || /* PC: --native-draw (game/native_draw/) */
++            !NativeDraw_FillScreen(map_draw_state.screen_fill_red, map_draw_state.screen_fill_green, map_draw_state.screen_fill_blue,
++                                   map_draw_state.screen_fill_alpha, map_draw_state.screen_fill_blend)) {
++            GsDraw_FillScreen(map_draw_state.screen_fill_red, map_draw_state.screen_fill_green, map_draw_state.screen_fill_blue,
++                              map_draw_state.screen_fill_alpha, map_draw_state.screen_fill_blend);
++        }
+     }
+     Game_DrawFade();
+     Splash_Draw();
+     if (Message_IsBoxOpen() != 0) {
+         if (message_dim_alpha < 0x40) {
+-            message_dim_alpha += 0x10;
++            message_dim_alpha += 0x20;
+             if (message_dim_alpha > 0x40) {
+                 message_dim_alpha = 0x40;
+             }
+         }
+     } else if (message_dim_alpha > 0) {
+-        message_dim_alpha -= 0x10;
++        message_dim_alpha -= 0x20;
+         if (message_dim_alpha < 0) {
+             message_dim_alpha = 0;
+         }
+     }
+     if (message_dim_alpha != 0) {
+-        GsDraw_FillScreen(0, 0, 0, message_dim_alpha, 0x44);
++        if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_FillScreen(0, 0, 0, message_dim_alpha, 0x44)) { /* PC: --native-draw */
++            GsDraw_FillScreen(0, 0, 0, message_dim_alpha, 0x44);
++        }
+     }
+     Message_Update();
+     if (game_status.paused) {
+-        GsDraw_FillScreen(0, 0, 0, 0x40, 0x44);
++        if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_FillScreen(0, 0, 0, 0x40, 0x44)) { /* PC: --native-draw */
++            GsDraw_FillScreen(0, 0, 0, 0x40, 0x44);
++        }
+         Hud_DrawPaused();
+     }
+-    Game_ApplyBrightness(game_options[10]);
++    if (!port_native_draw(PORT_ND_PASSES) || !NativeDraw_Brightness(game_options[10])) { /* PC: --native-draw (game/native_draw/) */
++        Game_ApplyBrightness(game_options[10]);
++    }
++    ScreenFx_End(); /* PC: KF4_FX */
+     func_001095D8();
+ }
+ 
+@@ -608,7 +662,8 @@ void GameLoop_UpdateCamera(void) {
+         camera_state.position[0] = player_state.position.x;
+         camera_state.position[2] = player_state.position.z;
+         camera_state.position[1] =
+-            player_state.position.y - 220.0f + player_state.head_bob_offset + player_state.landing_dip_offset + camera_state.height_offset;
++            player_state.position.y - 220.0f + player_state.head_bob_offset + player_state.landing_dip_offset + camera_state.height_offset +
++            (player_state.death_timer > 0 ? 165.0f * ((f32)player_state.death_timer / 60.0f) : 0.0f);
+         Vector_Subtract(direction, target, camera_state.position);
+         camera_state.pitch =
+             atan2f(-direction[1], sqrtf(direction[0] * direction[0] + direction[2] * direction[2]));
+@@ -656,14 +711,22 @@ void GameLoop_SetCameraMatrices(int projection, int mode) {
+     f32 other[16];
+     f32 translation[4];
+     f32 angle;
++    f32 scrz = mode == 2 ? 512.0f : port_fov_scrz();
+ 
+     switch (projection) {
+     case 0:
+-        sceVu0ViewScreenMatrix(view_screen_matrix, 512.0f, 1.0f, 1.0f, 2048.0f, 2048.0f, 1.0f, 1048560.0f, 1.0f, 65535.0f);
++        /* PC: --widescreen: three quarters as wide, so the 640 columns span a 16:9 view */
++        /* PC: --draw-distance: the far plane further (game/draw_distance.c) */
++        sceVu0ViewScreenMatrix(view_screen_matrix, scrz, port_widescreen() ? 0.75f : 1.0f, 1.0f, 2048.0f, 2048.0f, 1.0f,
++                               1048560.0f, 1.0f, DrawDistance_FarZ(65535.0f));
+         break;
+     case 1:
+-        sceVu0ViewScreenMatrix(view_screen_matrix, 512.0f, 0.4f, 0.5714286f, 2048.0f, 2048.0f, 1.0f, 1048560.0f, 1.0f,
+-                               65535.0f);
++        /* PC: --widescreen: the reflection's picture three quarters as wide too. The water looks it up by the place
++           on the screen (Wobble_DrawRippledModel: the whole frame is the whole picture), so its 256 columns have to
++           span what the frame's 640 do: left at 0.4, a reflection lay a third further from the screen's middle
++           than what it reflects. */
++        sceVu0ViewScreenMatrix(view_screen_matrix, scrz, port_widescreen() ? 0.4f * 0.75f : 0.4f, 0.5714286f, 2048.0f,
++                               2048.0f, 1.0f, 1048560.0f, 1.0f, DrawDistance_FarZ(65535.0f)); /* PC: --draw-distance */
+         break;
+     }
+     translation[0] = -camera_state.position[0];
+@@ -703,6 +766,7 @@ void GameLoop_SetCameraMatrices(int projection, int mode) {
+         sceVu0MulMatrix(world_screen_matrix, view_screen_matrix, local);
+         break;
+     }
++    FrameInterp_MarkCamera(projection, mode); /* PC: in GameLoop_DrawFrame only */
+ }
+ 
+ /* Runs the queued sound loads, one at a time. */
+@@ -729,7 +793,7 @@ void GameLoop_RunSoundLoads(void) {
+     }
+     switch (sound_load_queue.step) {
+     case 1:
+-        sound_load_queue.map_bank_load_pending = Sound_LoadMapBankStep((int)sound_load_queue.pending_map_slot, sound_load_queue.map_bank_load_pending);
++        sound_load_queue.map_bank_load_pending = Sound_LoadMapBankStep(sound_load_queue.pending_map_slot, sound_load_queue.map_bank_load_pending);
+         if (sound_load_queue.map_bank_load_pending == 0) {
+             sound_load_queue.pending_map_slot = NULL;
+             sound_load_queue.step = 0;
+@@ -854,9 +918,6 @@ void GameLoop_OpenRequestedMenu(void) {
+             Player_CastMagic(game_status.magic_to_cast);
+             game_status.magic_to_cast = 0;
+         }
+-        if (player_state.weapon != player_previous.weapon) {
+-            player_state.power_gauge = 0;
+-        }
+         if (player_state.equipped_magic != 0 && player_previous.equipped_magic != player_state.equipped_magic) {
+             player_state.charging_magic = player_state.equipped_magic;
+             player_state.magic_gauge = 0;
+@@ -1020,6 +1081,12 @@ void GameLoop_UpdatePause(void) {
+     PlayTime play_time;
+ 
+     if (pad_state[1] & pause_button) {
++        if (IngameConfig_IsPcMenusActive() != 0 && game_status.player_control != 0 &&
++            player_state.death_timer == 0 && !(game_status.update_hold_flags & 1)) {
++            IngameConfig_RequestPauseMenu();
++            game_status.bit2 = TRUE;
++            return;
++        }
+         PlayTime_Update();
+         game_status.paused = TRUE;
+         play_time = current_play_time;
+@@ -1060,6 +1127,7 @@ void GameLoop_UpdatePause(void) {
+ void GameLoop_CancelMenuRequests(void) {
+     if (game_status.bit2 || game_status.bit3 || game_status.bit4 || game_status.save_requested ||
+         game_status.bit8 || game_status.bit14) {
++        IngameConfig_ClearPauseMenu();
+         game_status.bit2 = 0;
+         game_status.bit3 = 0;
+         game_status.save_requested = 0;
+diff --git a/src/game/core/game_state.c b/src/game/core/game_state.c
+index 407b2126da923cd66fbbe6defac43ca9fcfe89d1..0091216ce5212fe97525241e9e46cf9e5d37d122 100644
+--- a/src/game/core/game_state.c
++++ b/src/game/core/game_state.c
+@@ -3,15 +3,10 @@
+ #include "map/map.h"
+ 
+ GameStatus game_status = { 0 }; /* 0x38CC50 the status of the running game */
+-/* Field aliases other files still use by their own names. */
+-/* 0x38CC57 unk07: 0 holds back the walk and step buttons; Player_Update sets it to 1 again */
+-asm(".globl player_can_walk\nplayer_can_walk = game_status + 0x7");
+-asm(".globl game_status_flags\ngame_status_flags = game_status + 0x24");  /* 0x38CC74 the flag word */
+-/* 0x38CC80 unk30: the updates held back (0x1 the player, 0x4 the entities, 0x8 the map objects' sway,
+-   0x10 falling items, ...) */
+-asm(".globl suspended_updates\nsuspended_updates = game_status + 0x30");
+-/* 0x38CC84 save_area: the message id of the area name the save list shows */
+-asm(".globl save_area_name_id\nsave_area_name_id = game_status + 0x34");
++/* The names other files used for its fields (asm aliases on the PS2 build): player_can_walk is
++   movement_input_enabled (0x38CC57), game_status_flags the flag word at 0x24 (0x38CC74),
++   suspended_updates update_hold_flags (0x38CC80: 0x1 the player, 0x4 the entities, 0x8 the map objects'
++   sway, 0x10 falling items, ...), save_area_name_id save_area. */
+ 
+ /* 0x38CCA0 default light block for map objects: one light (125, 110, 83) */
+ MapLightBlockLights map_object_default_lights __attribute__((aligned(16))) = {
+@@ -20,7 +15,6 @@ MapLightBlockLights map_object_default_lights __attribute__((aligned(16))) = {
+ };
+ 
+ MapSlot map_slots[2] = { 0 }; /* 0x38CD20 the two loaded maps */
+-asm(".globl map_slot0_header\nmap_slot0_header = map_slots + 0x8");  /* 0x38CD28 slot 0's header (sound/sound_game.c) */
+ 
+ /* 0x38CDE0 the prop of each prop id, per map slot */
+ MapProp *map_slot_props[2][0x100] = { 0 };
+diff --git a/src/game/core/ini.c b/src/game/core/ini.c
+index 3199611a138e9e19f0d3ed94e30ff231afcda6fc..ae4771b0058be189e29726bcad4f40f6b79236ee 100644
+--- a/src/game/core/ini.c
++++ b/src/game/core/ini.c
+@@ -2,6 +2,9 @@
+    line to the handler of its key; the key table ini_keys lists the keys and their handlers. */
+ #include "core/ini.h"
+ #include "player/player.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ extern char ini_path_format[];           /* "ini/%4.4d.ini" */
+ extern char file_load_buffer[];           /* where the file is read to */
+@@ -12,13 +15,6 @@ extern LevelRecord worn_item_level_records[160];
+ extern u8 spell_levels[6][5];
+ extern u16 spell_experience[6][5];
+ 
+-int sprintf(char *, char *, ...);
+-u32 strlen(char *);
+-int strncmp(const char *, const char *, u32);
+-char *strchr(const char *, int);
+-char *strrchr(const char *, int);
+-int atoi(const char *);
+-void *memset(void *, int, u32);
+ int File_Open(char *, int, int);
+ int File_Read(int, void *, int);
+ int File_Close(int);
+@@ -91,8 +87,6 @@ IniKeyHandler ini_keys[30] = {
+     { "debug_magic_rapid_fire", (void (*)(char *))Ini_SetDebugMagicRapidFire },
+     { "", NULL },
+ };
+-/* 0x42BBE0 effect/item_effect.c's item_effect_defs as indexed from item kind 0 */
+-asm(".globl item_effect_defs_by_kind\nitem_effect_defs_by_kind = ini_keys + 0x3D0\n");
+ 
+ static void Ini_SetText(char *text, int length);
+ static char *Ini_ReadLine(void);
+@@ -105,6 +99,7 @@ void Ini_Load(int number) {
+     int file;
+     int i;
+     char *line;
++    int size;
+ 
+     sprintf(path, ini_path_format, number);
+     file = File_Open(path, 0, 1);
+@@ -115,9 +110,9 @@ void Ini_Load(int number) {
+             return;
+         }
+     }
+-    line = (char *)File_Read(file, file_load_buffer, -1);
++    size = File_Read(file, file_load_buffer, -1);
+     File_Close(file);
+-    Ini_SetText(file_load_buffer, (int)line);
++    Ini_SetText(file_load_buffer, size);
+     while ((line = Ini_ReadLine()) != NULL) {
+         for (i = 0; ini_keys[i].handler != NULL; i++) {
+             if (strncmp(line, ini_keys[i].key, strlen(ini_keys[i].key)) == 0) {
+diff --git a/src/game/core/load.h b/src/game/core/load.h
+index b2eb16e2ec86377ea0df1ae412d01092e8c1facb..a4c733caa329f90ce87f26c68c50b9914f227e63 100644
+--- a/src/game/core/load.h
++++ b/src/game/core/load.h
+@@ -17,15 +17,20 @@ typedef struct {
+     int file_handle;                /* 0x24 -1 when closed */
+ } LoadJob;
+ 
+-/* the job Sound_BgmFadeOut and Sound_BgmLoadVoice step: control words, the IOP handle it got and its arguments */
++/* the job Sound_BgmFadeOut and Sound_BgmLoadVoice step: the BGM's LoadJob (bgm_load_job) seen as control words,
++   the IOP handles it got and its arguments. On the PC its fields are placed by LoadJob's own offsets. */
+ typedef struct {
+-    int *ctl;                       /* 0x00 */
+-    char pad04[0x0C];
+-    s32 result;                     /* 0x10 handle, negative until loaded */
+-    s32 sequence_index;             /* 0x14 the sequence bank the load started */
+-    s32 load_index;                 /* 0x18 the voice or sequence bank the load fills */
+-    s32 spu_dest;                   /* 0x1C where the samples go in sound memory */
++    int *ctl;                       /* 0x00 LoadJob.buffers */
++    char pad04[offsetof(LoadJob, voice_index) - sizeof(int *)];
++    s32 result;                     /* 0x10 LoadJob.unk10: the voice, negative until loaded */
++    s32 sequence_index;             /* 0x14 LoadJob.unk14: the sequence bank the load started */
++    s32 load_index;                 /* 0x18 the first word of LoadJob.pad18: the voice or sequence bank the load fills */
++    s32 spu_dest;                   /* 0x1C its second word (0xBB810 in bgm_load_job): where the samples go in sound memory */
+ } IopLoadJob;
++_Static_assert(offsetof(IopLoadJob, result) == offsetof(LoadJob, voice_index), "IopLoadJob is not LoadJob");
++_Static_assert(offsetof(IopLoadJob, sequence_index) == offsetof(LoadJob, sequence_index), "IopLoadJob is not LoadJob");
++_Static_assert(offsetof(IopLoadJob, load_index) == offsetof(LoadJob, pad18), "IopLoadJob is not LoadJob");
++_Static_assert(offsetof(IopLoadJob, spu_dest) == offsetof(LoadJob, pad18) + 4, "IopLoadJob is not LoadJob");
+ 
+ /* LoadRequest.target (Sound_ReadRequestFile) */
+ typedef struct {
+@@ -51,7 +56,8 @@ typedef struct ChunkUpload {
+     char pad00[0x08];
+     int file_handle;                /* 0x08 the file being read; -1 when done */
+     ChunkPoolNode *pool_node;       /* 0x0C the node whose buffer holds the chunk list */
+-    char pad10[0x08];
++    void *pad10[2];                 /* 0x10 LinkNode.unk10 and next (ui/link.h): the same nodes are viewed as both, so
++                                       on the PC these are pointer-sized like LinkNode's */
+     void (*callback)(struct ChunkUpload *upload); /* 0x18 runs the next stage */
+     int stage;                      /* 0x1C index into the stage handlers */
+     int done;                       /* 0x20 */
+@@ -83,7 +89,7 @@ typedef struct {
+ 
+ /* an IOP heap block load: the sizes it settled on and the heap it got */
+ typedef struct {
+-    IopLoadBuffer *buffer;          /* 0x00 */
++    EEWord buffer;                  /* 0x00 (IopLoadBuffer *) a view of SoundReloadRequest */
+     char pad04[0x04];
+     s32 size;                       /* 0x08 */
+     s32 unk0C;                      /* 0x0C */
+diff --git a/src/game/core/load_buffer.c b/src/game/core/load_buffer.c
+index 26c8e1a0c1ad74429ae52b9eab1bda87299cc02a..88494046cf28be3811e2c4b9898f0769c67807e5 100644
+--- a/src/game/core/load_buffer.c
++++ b/src/game/core/load_buffer.c
+@@ -3,6 +3,3 @@
+ 
+ /* 0x249680 the file-load buffer; the sound heap starts at its 64-byte boundary */
+ char file_load_buffer[0x100000] = { 0 };
+-
+-/* sound_heap_base names the heap's base byte: ((u32)sound_heap_base >> 6) << 6 is file_load_buffer */
+-asm(".globl sound_heap_base\nsound_heap_base = file_load_buffer + 0x3F\n");
+diff --git a/src/game/core/memory.c b/src/game/core/memory.c
+index 87d9fcc2e8e56dd151bd6ddcf536c673f930537d..1dc5fded58df11232978094805f663b1e4fb124b 100644
+--- a/src/game/core/memory.c
++++ b/src/game/core/memory.c
+@@ -1,7 +1,9 @@
+ #include "core/memory.h"
+ #include "map/map.h"
++#include "entity/entity.h"
++#include "effect/effect.h"
+ 
+-#define MEMORY_ARENA_SIZE 0x1600000
++#define MEMORY_ARENA_SIZE 0x1700000 /* 0x1600000 on the PS2; the PC's areas below are larger */
+ 
+ /* the sizes of the areas, in bytes */
+ extern int packet_area_size;        /* the packet buffers' area */
+@@ -19,26 +21,30 @@ extern MapSlotMemory map_slot_memory[2];
+ extern MapSlotMemory *map_slot_area;  /* the two map slots' memory, the array above */
+ extern char *map_file_area;
+ extern char *map_work_area;
+-extern int packet_area;              /* the packet area */
++extern sptr packet_area;             /* the packet area */
+ extern char *effect_area;
+ extern char *entity_pool_area;      /* the entity pool blocks and work areas (entity/entity_pool.c) */
+ extern char *held_weapon_area;
+-extern int trade_menu_arena;
++extern sptr trade_menu_arena;
+ extern char *hud_area;              /* the HUD textures (ui/hud.c) */
+ extern char *item_effect_area;
+ extern char *sound_bank_area;
+ 
+-static char memory_arena[MEMORY_ARENA_SIZE]; /* 0x5FAF80 every area lies in it */
++/* 0x5FAF80 every area lies in it; on the PC it is in game RAM at the same EE address, so the files
++   loaded into its areas can hold EE addresses (port/host.h) */
++#define memory_arena EE_RAM_AT(char *, 0x5FAF80)
+ 
+ /* Clears the arena, sets the size of each area and lays them out. */
+ void Memory_Init(void) {
+-    Memory_ClearWords(memory_arena, sizeof(memory_arena) / 4);
++    Memory_ClearWords(memory_arena, MEMORY_ARENA_SIZE / 4);
+     packet_area_size = 0x280000;
+-    effect_area_size = 0x1D0000;
++    /* the effects' model memory, the entity work areas and the map models hold structs that are larger on the PC:
++       those areas grow by what they need (0x1D0000, 0x300000 and 0x200000 on the PS2) */
++    effect_area_size = (int)(0x1D0000 + EFFECT_COUNT * (EFFECT_MODEL_MEMORY_SIZE - 0x800));
+     held_weapon_area_size = 0xA0000;
+-    map_work_area_size = 0x200000;
++    map_work_area_size = (int)(2 * MODEL_INSTANCE_AREA_SIZE(0x100000)); /* two halves, one per map slot */
+     map_file_area_size = 0xA80000;
+-    entity_pool_area_size = 0x300000;
++    entity_pool_area_size = (int)(0x280000 + ENTITY_MODEL_WORK_AREA_COUNT * ENTITY_MODEL_WORK_AREA_SIZE);
+     hud_area_size = 0x20000;
+     item_effect_area_size = 0x80000;
+     D_00446F2C = 0x60000;
+@@ -95,7 +101,7 @@ void Memory_PlaceAreas(void) {
+     char *next_area = memory_arena;
+ 
+     map_slot_area = map_slot_memory;
+-    packet_area = (int)next_area;
++    packet_area = (sptr)next_area;
+     next_area += packet_area_size;
+     trade_menu_arena = packet_area;
+     effect_area = next_area;
+diff --git a/src/game/core/play_time.c b/src/game/core/play_time.c
+index 608506cc622493703936bd88ef11da2034bd713b..a609b448fd8abef996a5fc7af38eea53dac673fd 100644
+--- a/src/game/core/play_time.c
++++ b/src/game/core/play_time.c
+@@ -1,4 +1,5 @@
+ #include "core/game.h"
++#include <libcdvd.h>
+ 
+ #define BCD2DEC(x) (((x) & 0xF) + ((x) >> 4) * 10)
+ 
+@@ -9,10 +10,9 @@ int PlayTime_ClockSecondsBetween(ClockTime, ClockTime);
+ int PlayTime_ClockMinutesBetween(ClockTime, ClockTime);
+ int PlayTime_ToSeconds(ClockTime);
+ int PlayTime_ToMinutes(ClockTime);
+-int mktime(void *);
++#include "port/libc_ps2.h" /* PC: newlib's mktime on the game's struct tm */
+ int PlayTime_ClockSecondsSinceStart(void);
+ int PlayTime_DayOfYear(ClockTime);
+-int sceCdReadClock(ClockTime *);
+ 
+ extern ClockTime play_clock_start;
+ extern ClockTime play_time_base;
+@@ -187,7 +187,7 @@ int PlayTime_ToMinutes(ClockTime play_time) {
+ int PlayTime_ReadRealTimeClock(ClockTime *time) {
+     int result;
+ 
+-    result = sceCdReadClock(time);
++    result = sceCdReadClock((sceCdCLOCK *)time);
+     time->sec = BCD2DEC(time->sec);
+     time->min = BCD2DEC(time->min);
+     time->hour = BCD2DEC(time->hour);
+diff --git a/src/game/core/system.c b/src/game/core/system.c
+index d8fb9aac24ace72bfc11c16896369294b8455f2c..b7556af05a7e19d56fba28d99315223987599682 100644
+--- a/src/game/core/system.c
++++ b/src/game/core/system.c
+@@ -6,6 +6,13 @@
+ #include "core/game.h"
+ #include "input/pad.h"
+ #include "gfx/gs.h"
++#include <libdev.h>
++#include <libdma.h>
++#include <libgraph.h>
++#include <libmc.h>
++#include <libsdr.h>
++#include <libvu0.h>
++#include <sifdev.h>
+ 
+ extern int opening_movie_skipped; /* set once START was pressed during the opening movie */
+ extern char *map_file_area;        /* the memory area the movie player is given as its heap */
+@@ -13,9 +20,10 @@ extern int map_file_area_size;          /* the size it is given for that heap */
+ extern int context1_buffer_half;          /* the half of the first double buffer in use; each swap flips it */
+ extern int context2_buffer_half;          /* the same for the second */
+ extern int D_00446F80;
+-extern u32 game_status_flags[];
+-extern s64 game_dbuff_clear_color[];
+-extern s64 game_dbuff_context2_clear_color[];
++extern GameStatus game_status;
++#define game_status_flags ((u32 *)((u8 *)&game_status + 0x24)) /* the flag word at 0x24 */
++#define game_dbuff_clear_color ((s64 *)&game_dbuff.clear0.rgbaq)
++#define game_dbuff_context2_clear_color ((s64 *)&game_dbuff_context2.clear0.rgbaq)
+ extern char opening_movie_path[];       /* "cdrom0:\DATA\KF4OP.PSS;1" */
+ extern char ending_movie_path[];        /* "cdrom0:\DATA\KF4ED.PSS;1" */
+ extern char staff_roll_movie_path[];    /* "cdrom0:\DATA\KF4STAFF.PSS;1" */
+@@ -28,31 +36,20 @@ extern GsDoubleBuffer game_dbuff_context2;  /* the same frame buffers, drawn thr
+ extern GsRegisterPair frame_dispfb_regs;    /* the DISPFB values of the two frames */
+ extern GsRegisterPair frame_display_regs;   /* the DISPLAY values of the two frames */
+ 
+-int Movie_Play(char *, u32, u32, int (*)(void), u32, s16, s16, s16);
++int Movie_Play(char *, char *, u32, int (*)(void), u32, s16, s16, s16);
+ void Packet_SwapBuffers(void);
+ void DrawList_Clear(void);
+ void func_001095D0(void);
+ void GsDraw_ResetDrawTarget(void);
+-void GsDraw_FillScreen(s64, s64, s64, s64, s64); // match: retail passes the last value as a 64-bit constant (0x100000044)
++void GsDraw_FillScreen(int, int, int, int, s64);
+ void func_001095D8(void);
+ void Packet_SendChain(void);
+ void Packet_WaitForSend(void);
+ void SoundDriver_ReleaseAll(void);
+ void Sound_Init(void);
+-int sceGsSyncV(int);
+ void Vram_Clear(int, int);
+ int func_0022B5B8();
+ int func_0022B8E8();
+-int sceDevVu0Pause();
+-int sceDevVu0SetTBit();
+-int sceDmaReset(int);
+-int sceGsResetGraph(int, int, int, int);
+-int sceGsResetPath();
+-int sceMcInit();
+-int sceSdRemoteInit();
+-int sceSifInitIopHeap();
+-void sceGsSetDefDBuff(void *, s16, s16, s16, s16, s16, s16);
+-void sceVu0CopyMatrix(void *, void *);
+ 
+ /* The opening movie's per-frame callback (given to Movie_Play by Movie_PlayOpening): polls the controller
+    and returns TRUE, ending the movie, when START is pressed. */
+@@ -72,7 +69,7 @@ void Movie_PlayOpening(void) {
+     char buf[0x40]; /* unused, but retail reserves the 0x40 bytes */
+ 
+     opening_movie_skipped = 0;
+-    Movie_Play(opening_movie_path, (u32)map_file_area, map_file_area_size, Movie_PollSkip, 0x3FFF, 2, 0, 0);
++    Movie_Play(opening_movie_path, map_file_area, map_file_area_size, Movie_PollSkip, 0x3FFF, 2, 0, 0);
+     temp = (s64)0xC000 << 17;
+     game_dbuff_clear_color[0] = temp;
+     game_dbuff_clear_color[30] = temp;
+@@ -85,7 +82,7 @@ void Movie_PlayOpening(void) {
+     context1_buffer_half = 0;
+     context2_buffer_half = 0;
+     GsDraw_ResetDrawTarget();
+-    GsDraw_FillScreen(0, 0, 0, 0x80, 0x100000044L);
++    GsDraw_FillScreen(0, 0, 0, 0x80, 0x100000044LL);
+     func_001095D8();
+     context1_buffer_half = 1;
+     context2_buffer_half = 1;
+@@ -103,9 +100,9 @@ void Movie_PlayEnding(void) {
+ 
+     opening_movie_skipped = 0;
+     if ((game_status_flags[0] >> 11) & 1) {
+-        Movie_Play(ending_movie_path, (u32)map_file_area, map_file_area_size, 0, 0x3FFF, 2, 0, 0);
++        Movie_Play(ending_movie_path, map_file_area, map_file_area_size, 0, 0x3FFF, 2, 0, 0);
+     } else {
+-        Movie_Play(staff_roll_movie_path, (u32)map_file_area, map_file_area_size, 0, 0x3FFF, 2, 0, 0);
++        Movie_Play(staff_roll_movie_path, map_file_area, map_file_area_size, 0, 0x3FFF, 2, 0, 0);
+     }
+     sceGsSyncV(0);
+     sceGsSyncV(0);
+@@ -157,7 +154,7 @@ void Display_Init(void) {
+     Display_BuildProjection(projection_matrix, 512.0f, 1.0f, 65536.0f);
+     context1_buffer_half = 0;
+     D_00446F80 = 0;
+-    game_dbuff.clear1.rgbaq = game_dbuff.clear0.rgbaq = 0x100000000L;
++    game_dbuff.clear1.rgbaq = game_dbuff.clear0.rgbaq = 0x100000000LL;
+     sceGsSetDefDBuff(&game_dbuff_context2, 0, 0x280, 0x1C0, 3, 0x3A, 1);
+     game_dbuff_context2.disp[0].dispfb.fbp = 0;
+     game_dbuff_context2.disp[1].dispfb.fbp = 0x8C;
+diff --git a/src/game/core/timer_setup.c b/src/game/core/timer_setup.c
+index 993f1034d1e0bd5e54f2c291e18e448ef2b2a88b..38dd95203ebd5c77a68e8fd604f2082bd6e255f6 100644
+--- a/src/game/core/timer_setup.c
++++ b/src/game/core/timer_setup.c
+@@ -1,9 +1,8 @@
+ /* EE timer set-up. */
+ #include "core/timer.h"
+ #include <eeregs.h>
++#include <eekernel.h>
+ 
+-int AddIntcHandler(int, void *, int);
+-int EnableIntc(int);
+ 
+ /* Programs one of the four EE timers (mode and compare value); timers 0 and 1 also get an interrupt handler.
+    main sets timer 0 up with it. Returns -1 for a timer number above 3. */

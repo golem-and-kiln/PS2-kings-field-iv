@@ -1,0 +1,57 @@
+# --- Never commit game data: disc images, executables, saves, extracted files ---
+*.iso
+*.bin
+*.cue
+*.chd
+*.img
+*.elf
+*.irx
+*.rom
+*.exe
+*.dll
+*.so
+*.dylib
+*.kf4save
+*.kf4state
+*.wav
+*.dat
+SLUS_*
+SLUS-*
+SLPS_*
+SLES_*
+SYSTEM.CNF
+baserom/
+assets/
+userdata/
+
+# --- Build output ---
+build/
+out/
+*.o
+*.obj
+*.a
+*.lib
+*.pdb
+*.map
+build.ninja
+objdiff.json
+.ninja_log
+.ninja_deps
+
+# --- splat output ---
+asm/
+config/undefined_*.txt
+config/auto/
+
+# --- Local toolchain / env ---
+tools/cc/
+.venv/
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+*.swp
+.splache
+
+# --- tools/patches.py working copy ---
+work/
