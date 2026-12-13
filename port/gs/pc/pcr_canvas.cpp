@@ -14,25 +14,21 @@
 #include <optional>
 #include <span>
 #include <list>
-#include <map>
 #include <memory>
 #include <unordered_map>
 #include <variant>
 #include <vector>
 
-#include "pcr_dynamic_state.h"
 #include "pcr_shaders.h"
 #include "pcr_gpu_time.h"
 #include "pcr_hang_watch.h"
 #include "pcr_pipelines.h"
 #include "pcr_plane_pass.h"
 #include "pcr_blend.h"
-#include "pcr_prim_layout.h"
 #include "pcr_dead_writes.h"
 #include "pcr_copy_pool.h"
 #include "pcr_spares.h"
 #include "pcr_textures.h"
-#include "port/zone_scope.hpp"
 
 extern "C" {
 #include "gsn_vram.h"
@@ -43,45 +39,46 @@ using namespace Vulkan;
 
 namespace pcr {
 
-// The frame profiler's zones (port/include/port/zones.h)
-const ZoneId canvas_upload_zone = port_zone_id("canvas upload", ZONE_WORK);
-const ZoneId canvas_vblank_zone = port_zone_id("canvas vblank", ZONE_WORK);
-const ZoneId canvas_scanout_zone = port_zone_id("canvas scanout", ZONE_WORK);
-const ZoneId canvas_submit_vkqueuesubmit_zone = port_zone_id("canvas submit (vkQueueSubmit)", ZONE_WORK);
-const ZoneId canvas_submit_planes_zone = port_zone_id("canvas submit_planes", ZONE_WORK);
-const ZoneId canvas_end_pass_zone = port_zone_id("canvas end_pass", ZONE_WORK);
-const ZoneId canvas_begin_pass_zone = port_zone_id("canvas begin_pass", ZONE_WORK);
-const ZoneId canvas_colour_surface_zone = port_zone_id("canvas colour_surface", ZONE_WORK);
-const ZoneId canvas_grow_zone = port_zone_id("canvas grow", ZONE_WORK);
-const ZoneId canvas_write_upload_into_surfaces_zone = port_zone_id("canvas write_upload_into_surfaces", ZONE_WORK);
-const ZoneId canvas_copy_between_surfaces_zone = port_zone_id("canvas copy_between_surfaces", ZONE_WORK);
-const ZoneId canvas_read_pixels_waits_for_the_gpu_zone = port_zone_id("canvas read_pixels (waits for the GPU)", ZONE_WAIT);
-const ZoneId canvas_bind_texture_zone = port_zone_id("canvas bind_texture", ZONE_WORK);
-const ZoneId canvas_keep_frame_zone = port_zone_id("canvas keep_frame", ZONE_WORK);
-const ZoneId canvas_evict_textures_zone = port_zone_id("canvas evict_textures", ZONE_WORK);
-const ZoneId canvas_draw_again_zone = port_zone_id("canvas draw_again", ZONE_WORK);
-const ZoneId canvas_put_vertices_on_gpu_zone = port_zone_id("canvas put_vertices_on_gpu", ZONE_WORK);
-const ZoneId canvas_put_cluts_on_gpu_zone = port_zone_id("canvas put_cluts_on_gpu", ZONE_WORK);
-const ZoneId canvas_put_table_on_gpu_zone = port_zone_id("canvas put_table_on_gpu", ZONE_WORK);
-const ZoneId canvas_copy_surfaces_for_the_pump_zone = port_zone_id("canvas copy_surfaces (for the pump)", ZONE_WORK);
-const ZoneId canvas_start_from_zone = port_zone_id("canvas start_from", ZONE_WORK);
-const ZoneId canvas_draw_again_alone_zone = port_zone_id("canvas draw_again_alone", ZONE_WORK);
-const ZoneId canvas_command_buffer_requested_zone = port_zone_id("canvas command buffer requested (Granite's lock)", ZONE_WAIT);
-const ZoneId canvas_flush_batch_zone = port_zone_id("canvas flush_batch", ZONE_WORK);
-const ZoneId canvas_room_for_planes_zone = port_zone_id("canvas room_for_planes", ZONE_WORK);
-const ZoneId canvas_draw_batch_zone = port_zone_id("canvas draw_batch", ZONE_WORK);
-const ZoneId canvas_make_again_zone = port_zone_id("canvas make_again", ZONE_WORK);
-const ZoneId canvas_draw_made_again_zone = port_zone_id("canvas draw_made_again", ZONE_WORK);
-const ZoneId canvas_draw_where_date_passes_zone = port_zone_id("canvas draw_where_date_passes", ZONE_WORK);
-const ZoneId canvas_fill_from_uploads_zone = port_zone_id("canvas fill_from_uploads", ZONE_WORK);
-
 namespace {
 
 uint32_t bits(uint64_t v, int at, int count) {
     return uint32_t((v >> at) & ((uint64_t(1) << count) - 1));
 }
 
-constexpr uint32_t no_zbuf = 0xFFFFFFFFu;  // (Surface::zbuf_page: none)
+// ---- What the shaders are given (shaders/pcr_common.h: the two must agree) -----------------------------------
+struct PrimPush {
+    float inv_size[2];
+    float zscale;
+    uint32_t zmax;
+    uint32_t flags;
+    uint32_t tex_size;
+    uint32_t clamp_lo, clamp_hi;
+    uint32_t test;
+    uint32_t fogcol;
+    uint32_t texa;
+    uint32_t tex1;
+    float lod_k;
+    uint32_t levels;
+    int32_t src_offset[2];
+    int32_t src_scale[2];
+    int32_t place[2];
+    int32_t dest_offset[2];
+    uint32_t alpha;
+    uint32_t clut_at;
+    uint32_t table;
+    uint32_t record; // (a run's programs, PCR_RECORDS: its first record in the picture's records, Impl::Runs)
+    uint32_t factors; // (a run's draw, PCR_RECORDS: its blend's factors from the shader, dual-source: F_DUAL | ...)
+    uint32_t trace_xy;   // (developers' pixel trace) the target's pixel traced: x | y << 16, or no_trace
+    uint32_t trace_draw; // ... the draw its fragments are recorded as
+    uint32_t merged;     // (a merged run's, PCR_RECORDS: not 0, its triangles from the picture's entries, Impl::Runs)
+    uint32_t plane_at = 0xFFFFFFFFu; // (a native draw's, exact Z: its triangle n's plane the planes buffer's n + this,
+                                     // n gl_VertexIndex / 3; no_plane none: pcr_exact_z.h's pcr_plane_of_draw)
+    uint32_t unused = 0;
+};
+static_assert(sizeof(PrimPush) <= 128, "push constants: 128 bytes at most");
+static_assert(sizeof(PrimPush) % 8 == 0, "a record: std430's stride of pcr_common.h's PcrRecord");
+constexpr uint32_t no_trace = 0xFFFFFFFFu; // (pcr_common.h's PCR_NO_TRACE)
+constexpr uint32_t no_plane = 0xFFFFFFFFu; // (pcr_exact_z.h's PCR_NO_PLANE)
 
 // The developers' pixel trace's buffer (pcr_prim.h's Trace, pcr_probe.h's): a head of 16 bytes (the fragments
 // recorded), the fragments' records (pcr.h's PcrTraceFragment), then the probes' (PcrTraceProbe)
@@ -91,6 +88,26 @@ constexpr size_t trace_bytes = trace_probe_offset + trace_probes * sizeof(PcrTra
 static_assert(sizeof(PcrTraceFragment) == 48 && sizeof(PcrTraceProbe) == 80, "pcr_prim.h's and pcr_probe.h's records");
 static_assert(trace_probe_offset == (1 + 4096 * 3) * 16, "pcr_probe.h's PCR_PROBE_FIRST");
 
+enum : uint32_t {
+    F_TME = 0x1,
+    F_FST = 0x2,
+    F_TFX_SHIFT = 2,
+    F_TCC = 0x10,
+    F_FGE = 0x20,
+    F_SRC_SHIFT = 6,
+    F_PASS_SHIFT = 9,
+    F_FBA = 0x800,
+    F_DATE = 0x8000,
+    F_DATM = 0x10000,
+    F_SHADER_BLEND = 0x20000,
+    F_SURFACE_CT16 = 0x40000,
+    F_MSAA = 0x80000,
+    F_SMOOTH_2D = 0x100000,
+    F_DECAL = 0x400000,
+    F_DECAL_LOSS = 0x800000, // (developers' decal losses: pcr_common.h)
+    F_DECAL_LOSS_FAR = 0x1000000,
+    F_EXACT_Z = 0x2000000, // (pcr_common.h's exact Z)
+};
 // PrimPush::factors (pcr_prim.h's o_factor): the blend's colour factors, source (bits 0-2) and destination (4-6), as
 // the shader gives them (FACTOR_*), the alpha written as the blend would have made it
 constexpr uint32_t F_DUAL = 0x80000000u;
@@ -108,6 +125,7 @@ uint32_t factor_code(VkBlendFactor f) {
     default: return FACTOR_NONE;
     }
 }
+enum : uint32_t { SRC_CT32 = 0, SRC_CT24 = 1, SRC_CT16 = 2, SRC_INDEX = 3, SRC_SURFACE = 4, SRC_SAMPLED = 5 };
 
 // (PrimPush::clut_at, Batch::clut_at: the CLUT is set 1's, not the kept walk's)
 constexpr uint32_t no_walk_clut = 0xFFFFFFFFu;
@@ -115,6 +133,50 @@ constexpr uint32_t no_walk_clut = 0xFFFFFFFFu;
 constexpr uint32_t no_table = 0xFFFFu;
 // (a kept walk's samplers, u_samplers: the stock nearest one and 15 of the walk's)
 constexpr uint32_t walk_samplers = 16;
+
+// Vertex::kicks[3] (pcr_prim.vert's PCR_K_*): a sprite's corner (0-3), a sprite's, UV for S and T
+enum : uint32_t { K_CORNER = 0x3, K_SPRITE = 0x4, K_FST = 0x8 };
+
+// (Vertex::rect: no texels known, the 2D mode's smooth not for its primitive)
+constexpr uint32_t no_rect = 0xFFFFFFFFu;
+
+struct Vertex {
+    float x, y;
+    uint32_t z;
+    uint8_t rgba[4];
+    float s, t, q;
+    float fog;
+    // (a picture between's corner, pcr_prim.vert's a_kicks: the kicks it is made of and how, K_* below; no_kick: as
+    // it is)
+    uint32_t kicks[4] = {no_kick, no_kick, no_kick, 0};
+    // (the 2D mode's smooth: the texels its primitive covers across, rect[0], and down, rect[1], each first | last << 16,
+    // of a sprite's or a 2D triangle's corners (FST, or one Z and Q); no_rect for the rest: texel_rect)
+    uint32_t rect[2] = {no_rect, no_rect};
+    // (exact Z, pcr_common.h) a whole Z its triangle's three corners share: the first corner's (link_corners)
+    uint32_t zref = 0;
+    // (exact Z by the plane, port/gs/pc/shaders/pcr_exact_z.h) its triangle's two other corners (link_corners): their
+    // X and Y and Z as this corner's are, and in a picture between what each is made of: a triangle's corner its own
+    // kick (kicks[0]), a sprite's its corner (kicks[3]'s K_CORNER bits; the sprite's two kicks are this corner's)
+    float other_xy[2][2] = {};
+    uint32_t other_z[2] = {};
+    uint32_t other_kick[2] = {no_kick, no_kick};
+};
+static_assert(sizeof(Vertex) == 92, "Vertex: the vertex shader's inputs, packed");
+
+// pcr_prim.vert's inputs, a location each (0-10): Vertex's fields, binding 0
+struct VertexInput {
+    VkFormat format;
+    uint32_t offset;
+};
+constexpr VertexInput vertex_inputs[] = {
+    {VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, x)},           {VK_FORMAT_R32_UINT, offsetof(Vertex, z)},
+    {VK_FORMAT_R8G8B8A8_UINT, offsetof(Vertex, rgba)},        {VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, s)},
+    {VK_FORMAT_R32_SFLOAT, offsetof(Vertex, fog)},            {VK_FORMAT_R32G32B32A32_UINT, offsetof(Vertex, kicks)},
+    {VK_FORMAT_R32G32_UINT, offsetof(Vertex, rect)},          {VK_FORMAT_R32_UINT, offsetof(Vertex, zref)},
+    {VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, other_xy)}, {VK_FORMAT_R32G32_UINT, offsetof(Vertex, other_z)},
+    {VK_FORMAT_R32G32_UINT, offsetof(Vertex, other_kick)},
+};
+constexpr uint32_t vertex_input_count = sizeof(vertex_inputs) / sizeof(vertex_inputs[0]);
 
 // Each triangle's corners given its first corner's Z as the Z they share (Vertex::zref) and its two other corners
 // (Vertex::other_*: the triangle's plane, the same from each corner); vertices three a triangle
@@ -174,12 +236,13 @@ uint32_t z_psm(uint64_t zbuf) {
 struct Surface {
     uint32_t base_page = 0, fbw = 0, psm = 0;
     uint32_t height = 0; // GS pixels
-    ImageHandle image;   // at the canvas's scale
+    ImageHandle image;   // at the canvas's scale (a depth surface's: with the canvas's samples)
     bool depth = false;
-    // (a depth surface, the depth rule's own copy of the depth: Canvas::Impl::rule_on_) its depth as a storage
-    // image, R32F (one layer: pcr_prim.h's image2DArray), read and written by the draws' critical sections; kept what image is by
-    // every clear, copy and draw of it
-    ImageHandle zcopy;
+    // MSAA (a colour surface at the canvas's samples above 1): the image drawn into, beside image, which every copy,
+    // read and upload uses. ms_ahead: drawn since image was (image made again from it, resolved, before it is read);
+    // ms_behind: image written since ms was (ms made again from it, expanded, before it is drawn into). Never both.
+    ImageHandle ms;
+    bool ms_ahead = false, ms_behind = false;
     // (a depth surface: the canvas's vblank it was last drawn with; one not drawn with for long is let go,
     // let_go_of_idle_depth)
     uint64_t used = 0;
@@ -187,14 +250,6 @@ struct Surface {
     // it since: the same clear again, the frame's second context's, need not clear it again)
     bool cleared = false;
     uint32_t cleared_z = 0;
-    // (a colour surface: the Z buffer its last draw with a depth test drew with, base page and format; no_zbuf none.
-    // Canvas::scanout_depth's)
-    uint32_t zbuf_page = no_zbuf, zbuf_psm = 0;
-    uint64_t zbuf_xyoffset = 0; // (... and that draw's XYOFFSET, and the drawing it was of: Canvas::begin_drawing)
-    uint64_t drawing = 0;
-    // (a depth surface: the colour page its last draw with a depth test drew into. The game's two frame buffers share
-    // one Z buffer: once the next frame is drawn it holds that frame's, and scanout_depth has none for the one shown.)
-    uint32_t drawn_for_page = no_zbuf;
 
     uint32_t width() const {
         return std::max(1u, fbw) * 64;
@@ -296,49 +351,36 @@ public:
         dual_cut_ = maker == 0x10DE;
         merged_dual_ok_ = merged_ok_ && f.enabled_features.dualSrcBlend && !merged_plain_ &&
                           (maker == 0x10DE || maker == 0x1002);
-        if (layers_on_) {
-            fprintf(stderr, "[pcr] depth: the GPU's%s, layers (%s) drawn %.3g Z nearer, slope %.3g, Z clamped at %s "
-                            "(KF4_PC_DEPTH=layers|unorm: developers' only)\n",
-                    unorm_on_ ? " in 16-bit steps (D16_UNORM)" : "",
-                    layers_which_ == LayersWhich::blended ? "blended" : "decals", layer_bias_.z256 / 256.0,
-                    layer_bias_.slope, pixel_clamp_ ? "each pixel" : "the corners");
-        } else if (!exact_z_) {
+        if (!exact_z_) {
             fprintf(stderr, "[pcr] exact Z off (%s): decals may lose to the surface under them here and there\n",
-                    depth_asked() == DepthAsked::gpu   ? "KF4_PC_DEPTH=gpu"
-                    : getenv("KF4_PC_EXACT_Z")         ? "KF4_PC_EXACT_Z=0"
+                    getenv("KF4_PC_EXACT_Z") ? "KF4_PC_EXACT_Z=0"
                     : !f.enabled_features.depthClamp ? "this GPU has no depth clamp"
                                                      : "this GPU has no 64-bit integers in shaders");
-        } else if (rule_on_) {
-            fprintf(stderr, "[pcr] depth: the depth rule (the shader tests the depth: fragment shader interlock)\n");
-        } else if (gs_whole_) {
-            fprintf(stderr, "[pcr] depth: the GS's whole Z at each pixel, no fraction (KF4_PC_DEPTH=gsexact: developers' "
-                            "only)\n");
-        } else {
-            fprintf(stderr, "[pcr] depth: exact Z with decals settled (%s)\n",
-                    depth_asked() == DepthAsked::exact ? "KF4_PC_DEPTH=exact" : "this GPU has no fragment shader interlock");
         }
     }
 
     ~Impl() {
+        warm_stop(); // (its thread reads warm_images_)
         end_pass();
         if (cmd_) {
             times_.end(*cmd_);
             submit_planes();
             device_.submit(cmd_);
         }
-        end_counters();
     }
 
     void watch_hangs(HangNotes &notes, const char *who) {
         hang_notes_ = &notes;
         hang_who_ = who;
-        if (strcmp(who, "kf4-pc") == 0 && !counting()) {
-            start_counters(); // (the developers' counters: the game's frames, not the pump's pictures between)
-        }
     }
 
     void set_scale(uint32_t x, uint32_t y) {
         pending_scale_ = {std::clamp(x, 1u, 8u), std::clamp(y, 1u, 8u)};
+    }
+
+    void set_msaa(uint32_t samples, bool cutout_aa) {
+        pending_samples_ = samples == 2 || samples == 4 || samples == 8 ? samples : 1;
+        cutout_aa_ = cutout_aa && sample_shading_;
     }
 
     void set_between(const Between *between) {
@@ -373,15 +415,9 @@ public:
             open_batch(s, p);
         }
         add_primitive(p);
-        batch_.draw_last = gpu_draw_;
     }
 
-    std::function<void(const GsRegisterFile &, uint32_t, const NativeBatch &)> native_observer_;
-
     void native_batch(const GsRegisterFile &file, uint32_t prim, const NativeBatch &nb) {
-        if (native_observer_) {
-            native_observer_(file, prim, nb);
-        }
         counts_.native_batches++;
         counts_.triangles += nb.triangle_count;
         DrawState s = state_of(file, prim);
@@ -398,10 +434,8 @@ public:
             batch_.runs.back().first + batch_.runs.back().count == nb.first_triangle) {
             batch_.runs.back().count += nb.triangle_count;
         } else {
-            batch_.runs.push_back(
-                {nb.first_triangle, nb.triangle_count, nb.instance, nb.picture_instance, nb.kind, nb.id[0], nb.id[1]});
+            batch_.runs.push_back({nb.first_triangle, nb.triangle_count, nb.instance, nb.picture_instance});
         }
-        batch_.draw_last = gpu_draw_;
     }
 
     void texture_written(uint64_t tex0, uint64_t texclut) {
@@ -417,14 +451,10 @@ public:
         }
     }
 
-    // block: the known block the bytes are (known_uploads.h), or no_block
-    static constexpr uint32_t no_block = 0;
-    void upload(const TransferRegisters &t, std::span<const uint8_t> bytes, uint32_t block = no_block) {
-        surface_writes_++; // (same_as_last_clear)
-        ZoneScope zone(canvas_upload_zone);
+    void upload(const TransferRegisters &t, std::span<const uint8_t> bytes) {
         flush_batch();
         TransferRegs regs = {t.bitbltbuf, t.trxpos, t.trxreg};
-        bool taken = block == no_block ? store_.upload(regs, bytes) : store_.upload_known(regs, bytes, block);
+        bool taken = store_.upload(regs, bytes);
         write_upload_into_surfaces(t, bytes);
         uint64_t chunk = taken ? store_.last_chunk() : 0;
         std::shared_ptr<const std::vector<uint8_t>> kept_bytes;
@@ -475,14 +505,7 @@ public:
         trace_.draw = draw;
     }
 
-    // (KF4_GPU_DRAWS) The GS draw sent next, as kf4-gsreplay numbers them: the GPU's intervals are written with the
-    // draws they were for (a batch's, its first and last; other work, the draw it came before). Batches are as without.
-    void gpu_draw(uint32_t draw) {
-        gpu_draw_ = draw;
-        times_.set_draws(draw, draw);
-    }
-
-    // In a pass of its own: the traced pixel in the surfaces its last draw drew into
+    // In a pass of its own: the traced pixel's samples in the surfaces its last draw drew into
     void trace_probe() {
         flush_batch();
         if (!trace_.on || !trace_.colour || trace_.probes >= trace_probes || !holds(colour_, trace_.colour)) {
@@ -490,14 +513,17 @@ public:
         }
         Surface &colour = *trace_.colour;
         Surface *depth = trace_.depth && holds(depth_, trace_.depth) ? trace_.depth : nullptr;
-        const Image &cimage = *colour.image;
+        const Image &cimage = colour.ms && !colour.ms_behind ? *colour.ms : *colour.image;
+        uint32_t samples = uint32_t(depth ? depth->image->get_create_info().samples : cimage.get_create_info().samples);
+        bool colour_read = uint32_t(cimage.get_create_info().samples) == samples;
         end_pass();
         CommandBuffer &c = cmd(GpuWork::surface);
         full_barrier(c);
-        c.set_program(probe_program_);
+        c.set_program(samples > 1 ? probe_ms_program_ : probe_program_);
         // (a depth surface's view: Granite samples its depth alone, the float view)
         c.set_texture(0, 0, depth ? depth->image->get_view() : cimage.get_view(), StockSampler::NearestClamp);
-        c.set_texture(0, 1, cimage.get_view(), StockSampler::NearestClamp);
+        c.set_texture(0, 1, colour_read ? cimage.get_view() : depth->image->get_view(),
+                      StockSampler::NearestClamp);
         c.set_storage_buffer(0, 2, *trace_buf_);
         struct {
             int32_t xy[2];
@@ -508,8 +534,8 @@ public:
         push.xy[1] = trace_.y;
         push.draw = trace_.draw;
         push.slot = trace_.probes;
-        push.samples = 1;
-        push.has_depth = depth ? 1u : 0u;
+        push.samples = samples;
+        push.has_depth = (depth ? 1u : 0u) | (colour_read ? 0u : 2u);
         push.zscale = trace_.zscale;
         c.push_constants(&push, 0, sizeof(push));
         c.dispatch(1, 1, 1);
@@ -554,9 +580,8 @@ public:
         decal_losses_ = on;
     }
 
-
     bool settled() const {
-        return pending_scale_ == scale_;
+        return pending_samples_ == samples_ && pending_scale_ == scale_;
     }
 
     void frame_mark(uint64_t value) {
@@ -585,7 +610,6 @@ public:
     }
 
     void upload_again(const GsRegisterFile &file, uint64_t value) {
-        surface_writes_++; // (same_as_last_clear)
         uint32_t k = uint32_t(value);
         const TransferRegisters now = {file.reg[gs_reg::bitbltbuf], file.reg[gs_reg::trxpos], file.reg[gs_reg::trxreg]};
         if (k >= uploads_frame_.size() || uint32_t(uploads_frame_[k].transfer.bitbltbuf >> 32) != uint32_t(value >> 32) ||
@@ -598,7 +622,6 @@ public:
     }
 
     void local_copy(const TransferRegisters &t) {
-        surface_writes_++; // (same_as_last_clear)
         flush_batch();
         if (keeping_) {
             kept_->steps.emplace_back(KeptCopy{t});
@@ -622,11 +645,6 @@ public:
             counts_.read_backs_from_surfaces++;
             return;
         }
-        // (part drawn over: as far as the uploads go, as the scene renderer answers it; issue 245)
-        if (store_.read_back_uploads(regs, fifo_)) {
-            counts_.read_backs_from_uploads++;
-            return;
-        }
         counts_.unsupported_read_backs++;
         fifo_.clear();
     }
@@ -642,7 +660,6 @@ public:
     }
 
     void forget() {
-        surface_writes_++; // (same_as_last_clear)
         flush_batch();
         kept_spoilt_ |= keeping_;
         end_pass();
@@ -671,9 +688,7 @@ public:
         }
     }
 
-    void vblank(uint64_t game_vblank) {
-        surface_writes_++; // (same_as_last_clear)
-        ZoneScope zone(canvas_vblank_zone);
+    void vblank() {
         flush_batch();
         if (!uploads_now_.empty()) {
             uploads_frame_.swap(uploads_now_);
@@ -684,7 +699,6 @@ public:
         // native widescreen switched off with the pump drawing)
         apply_scale();
         submit();
-        count_vblank(game_vblank); // (developers' counters)
         // (Granite lets go of a frame context's allocations, images and buffers only when frames move on: each
         // vblank, pictures or none, or a run that shows nothing holds all it ever drew)
         {
@@ -728,14 +742,12 @@ public:
     }
 
     void restore(std::span<const uint8_t> vram, const TextureStore::ClutState &clut) {
-        surface_writes_++; // (same_as_last_clear)
         forget();
         store_.restore_vram(vram);
         store_.set_clut_state(clut);
     }
 
     bool scanout(CommandBuffer &out, const ShownRect &rect, const Image &dst) {
-        ZoneScope zone(canvas_scanout_zone);
         flush_batch();
         // (submitted without a flush: the caller submits out right after, and that puts both on the GPU's queue in
         // one vkQueueSubmit)
@@ -744,12 +756,11 @@ public:
             return false;
         }
         Placed placed = colour_surface(rect.bp / 32, rect.bw, GSN_PSMCT32, rect.y + rect.h);
+        if (placed.surface) {
+            resolve(*placed.surface);
+        }
         submit(!submit_together());
         times_.begin(out, GpuWork::picture); // (the drawing submitted: what follows in out is the picture's)
-        if (shown_pages_[0] != rect.bp / 32) {
-            shown_pages_[1] = shown_pages_[0];
-            shown_pages_[0] = rect.bp / 32;
-        }
         Surface *s = placed.surface;
         if (!s) {
             return false;
@@ -776,72 +787,6 @@ public:
                            {x0, y0, 0}, {x1 - x0, y1 - y0, 1}, 0, 0, 0, 0, 1, VK_FILTER_NEAREST);
         }
         return true;
-    }
-
-    // (Canvas::scanout_depth) The depth aspect copied through a buffer (a depth image copies to no colour format)
-    std::optional<Canvas::ShownDepth> scanout_depth(CommandBuffer &out, const ShownRect &rect, const Image &dst) {
-        if (rect.w == 0 || rect.h == 0 || rect.psm != GSN_PSMCT32 || rect.lower_field ||
-            depth_format_ != VK_FORMAT_D32_SFLOAT_S8_UINT || dst.get_format() != VK_FORMAT_R32_SFLOAT) {
-            return std::nullopt;
-        }
-        Placed placed = colour_surface(rect.bp / 32, rect.bw, GSN_PSMCT32, rect.y + rect.h);
-        if (!placed.surface || placed.surface->zbuf_page == no_zbuf) {
-            return std::nullopt;
-        }
-        Canvas::ShownDepth shown; // (zscale 0 until the depth is copied)
-        shown.xyoffset[0] = float(bits(placed.surface->zbuf_xyoffset, 0, 16)) / 16.0f;
-        shown.xyoffset[1] = float(bits(placed.surface->zbuf_xyoffset, 32, 16)) / 16.0f;
-        shown.drawing = placed.surface->drawing;
-        Surface *depth = nullptr;
-        for (auto &d : depth_) {
-            if (d->base_page == placed.surface->zbuf_page && d->fbw == placed.surface->fbw &&
-                d->psm == placed.surface->zbuf_psm) {
-                depth = d.get();
-            }
-        }
-        if (!depth || !depth->image || depth->drawn_for_page != rect.bp / 32) {
-            return shown; // (none, or the next frame's)
-        }
-        uint32_t rx = rect.x + placed.x, ry = rect.y + placed.y;
-        uint32_t x0 = uint32_t(rx * scale_[0]), y0 = uint32_t(ry * scale_[1]);
-        uint32_t w = dst.get_width(), h = dst.get_height();
-        if (x0 + w > depth->image->get_width() || y0 + h > depth->image->get_height()) {
-            return shown; // (scaled, or the Z buffer shorter than the picture)
-        }
-        VkDeviceSize bytes = VkDeviceSize(w) * h * 4;
-        if (!depth_staging_ || depth_staging_->get_create_info().size < bytes) {
-            BufferCreateInfo info;
-            info.domain = BufferDomain::Device;
-            info.size = bytes;
-            info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            depth_staging_ = device_.create_buffer(info, nullptr);
-            if (!depth_staging_) {
-                fprintf(stderr, "[pcr] no buffer for a %ux%u picture's depth\n", w, h);
-                return shown;
-            }
-        }
-        out.barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT,
-                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        VkBufferImageCopy from = {};
-        from.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-        from.imageOffset = {int32_t(x0), int32_t(y0), 0};
-        from.imageExtent = {w, h, 1};
-        out.copy_image_to_buffer(*depth_staging_, *depth->image, 1, &from);
-        out.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
-                    VK_ACCESS_2_TRANSFER_READ_BIT);
-        VkBufferImageCopy to = {};
-        to.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        to.imageExtent = {w, h, 1};
-        out.copy_buffer_to_image(dst, *depth_staging_, 1, &to);
-        out.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-        shown.zscale = depth->psm == 0x30 ? 1.0f / 4294967296.0f : 1.0f / 16777216.0f;
-        return shown;
-    }
-
-    void begin_drawing(uint64_t drawing, Jitter jitter) {
-        drawing_ = drawing;
-        jitter_packed_ = jitter_packed(jitter);
     }
 
     // A lower field's rows x0..x1, y0..y1 of src stretched to twice their height into dst, a line of the picture lower
@@ -885,7 +830,6 @@ public:
     // so the GPU would start this thread's work only then (the pump's: up to a vblank later, kf4-pc's next picture).
     // flush false: handed to Granite but left for the next submit that flushes (one the caller makes at once).
     void submit(bool flush = true) {
-        ZoneScope zone(canvas_submit_vkqueuesubmit_zone);
         flush_run();
         end_pass();
         if (runs_.buffer) {
@@ -905,7 +849,6 @@ public:
 
     // (exact Z) The plane pass for the command buffer about to be submitted, submitted before it
     void submit_planes() {
-        ZoneScope zone(canvas_submit_planes_zone);
         if (planes_) {
             PlanePass::Submitted done = planes_->submit(times_);
             if (done.dispatches != 0 && hang_notes_) {
@@ -933,10 +876,7 @@ private:
     CommandBuffer &cmd() {
         flush_run(); // (what the caller records follows the run's draws)
         if (!cmd_) {
-            {
-                ZoneScope zone(canvas_command_buffer_requested_zone);
-                cmd_ = device_.request_command_buffer();
-            }
+            cmd_ = device_.request_command_buffer();
             set0_fresh_ = false;
             table_bound_ = VK_NULL_HANDLE;
             cmd_->set_dynamic_state(dynamic_.ds, dynamic_.blend);
@@ -946,7 +886,7 @@ private:
     }
 
     // Vulkan's dynamic state for the draws (cmake/granite_dynamic_state.cmake), as the GS has it: depth,
-    // stencil, culling and blend constants where the device has Vulkan 1.3 or VK_EXT_extended_dynamic_state; blending and the colour write mask too
+    // stencil, culling and blend constants where the device has Vulkan 1.3; blending and the colour write mask too
     // where it has VK_EXT_extended_dynamic_state3's. A batch that differs from the one before only there (native
     // 280's two blends, a DATE batch's stencil passes) then binds no pipeline of its own. KF4_PC_DYNAMIC=0: none
     // (the pipelines as before, to compare); 1: not the blending and the write mask.
@@ -958,7 +898,7 @@ private:
         int want = v ? atoi(v) : 2;
         const auto &f = device.get_device_features();
         DynamicChoice d;
-        d.ds = want >= 1 && has_dynamic_depth_state(f);
+        d.ds = want >= 1 && f.device_api_core_version >= VK_API_VERSION_1_3;
         d.blend = d.ds && want >= 2 && f.eds3_features.extendedDynamicState3ColorBlendEnable &&
                   f.eds3_features.extendedDynamicState3ColorBlendEquation &&
                   f.eds3_features.extendedDynamicState3ColorWriteMask;
@@ -985,7 +925,6 @@ private:
     // 009 a picture has about ten pass changes: the reflection's target, DATE's set-up, the pump's submits).
     // KF4_PC_PASS_BARRIER=full: the full barrier after every pass and before every pass, as before (to compare).
     void end_pass() {
-        ZoneScope zone(canvas_end_pass_zone);
         flush_run();
         if (pass_colour_) {
             cmd().end_render_pass();
@@ -1023,50 +962,7 @@ private:
     enum class PassReads { nothing, target };
 
     // The pass drawing into colour (and depth): the open one when it is that, else a new one
-    // (developers' KF4_PC_PLAIN_WORLD) The plain images for a world batch drawn for like: made at like's image's size
-    // (with a depth image of that size), marked to be cleared after each clear of the frame buffer. nullptr when they could not be made.
-    Surface *plain_surfaces(const Surface &like) {
-        const Image &li = *like.image;
-        if (!plain_colour_ || plain_colour_->image->get_width() != li.get_width() ||
-            plain_colour_->image->get_height() != li.get_height()) {
-            if (pass_colour_ == plain_colour_.get() && plain_colour_) {
-                end_pass();
-            }
-            auto make = [&](bool depth) {
-                auto s = std::make_unique<Surface>();
-                s->base_page = like.base_page;
-                s->fbw = like.fbw;
-                s->psm = like.psm;
-                s->height = like.height;
-                s->depth = depth;
-                ImageCreateInfo info =
-                    ImageCreateInfo::render_target(li.get_width(), li.get_height(),
-                                                   depth ? depth_format_for(like.psm) : colour_format);
-                info.usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-                s->image = device_.create_image(info, nullptr);
-                return s;
-            };
-            plain_colour_ = make(false);
-            plain_depth_ = make(true);
-            plain_stale_ = true;
-            fprintf(stderr, "[pcr] plain world: images %ux%u%s\n", li.get_width(), li.get_height(),
-                    plain_colour_->image && plain_depth_->image ? "" : " (not made)");
-        }
-        if (!plain_colour_->image || !plain_depth_->image) {
-            return nullptr;
-        }
-        if (plain_stale_) {
-            plain_stale_ = false;
-            plain_clear_ = true;
-            if (pass_colour_ == plain_colour_.get()) {
-                end_pass(); // (so that the next pass clears)
-            }
-        }
-        return plain_colour_.get();
-    }
-
     void begin_pass(Surface &colour, Surface *depth, PassReads reads) {
-        ZoneScope zone(canvas_begin_pass_zone);
         if (pass_colour_ == &colour && (depth == nullptr || pass_depth_ == depth) &&
             (reads == PassReads::nothing || pass_reads_ == reads)) {
             return;
@@ -1074,25 +970,12 @@ private:
         end_pass();
         RenderPassInfo rp;
         rp.num_color_attachments = 1;
-        rp.color_attachments[0] = &colour.image->get_view();
+        rp.color_attachments[0] = colour.ms ? &colour.ms->get_view() : &colour.image->get_view();
         rp.load_attachments = 1;
         rp.store_attachments = 1;
         if (depth) {
             rp.depth_stencil = &depth->image->get_view();
             rp.op_flags = RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
-        }
-        // (developers' KF4_PC_PLAIN_WORLD: the plain images' first pass after the frame buffer's clear clears them, colour and depth,
-        // with the pass's load op: a fast clear. Its depth is attached whether this batch tests it or not.)
-        if (&colour == plain_colour_.get() && plain_clear_) {
-            rp.load_attachments = 0;
-            rp.clear_attachments = 1;
-            rp.clear_color[0] = {};
-            rp.depth_stencil = &plain_depth_->image->get_view();
-            rp.op_flags = RENDER_PASS_OP_CLEAR_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
-            rp.clear_depth_stencil = {0.0f, 0};
-            depth = plain_depth_.get();
-            plain_clear_ = false;
-            counts_plain_clears_++;
         }
         RenderPassInfo::Subpass subpass = {};
         if (reads == PassReads::target) {
@@ -1134,91 +1017,10 @@ private:
         device_.get_device_table().vkCmdPipelineBarrier2(c.get_command_buffer(), &dep);
     }
 
-    // ---- The depth rule's own copy of the depth (rule_on_: Surface::zcopy) ----
-    // A copy for a depth image: R32F, one layer, not cleared (a spare of its kind where there is one)
-    ImageHandle make_zcopy(const Image &depth) {
-        ImageCreateInfo info = ImageCreateInfo::immutable_2d_image(depth.get_width(), depth.get_height(), VK_FORMAT_R32_SFLOAT);
-        info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        info.layers = 1;
-        info.levels = 1;
-        info.flags = 0;
-        info.misc = IMAGE_MISC_FORCE_ARRAY_BIT; // (pcr_prim.h's image2DArray, of one layer)
-        info.layout = ImageLayout::General;
-        info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
-        if (spares_on_) {
-            ImageKind kind = {info.width, info.height, uint32_t(info.format), 1u | info.layers << 8, uint32_t(info.usage)};
-            if (ImageHandle spare = spares_->take(kind)) {
-                return spare;
-            }
-        }
-        ImageHandle image = device_.create_image(info, nullptr);
-        if (!image) {
-            fprintf(stderr, "[pcr] no image for a %ux%u depth copy\n", info.width, info.height);
-        }
-        return image;
-    }
-
-    // A depth surface's image (and its copy, made here where the depth rule keeps one) cleared whole to depth
-    // (outside a pass, between full barriers the caller records)
-    void clear_depth_image(CommandBuffer &c, const Image &image, ImageHandle &zcopy, float depth) {
-        VkClearValue value = {};
-        value.depthStencil.depth = depth;
-        // (the stencil with it: zero, as the decals' settle wants it, settle_decal_depth)
-        c.clear_image(image, value, stencil_on_ ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
-                                                : VK_IMAGE_ASPECT_DEPTH_BIT);
-        if (!rule_on_) {
-            return;
-        }
-        if (!zcopy || zcopy->get_width() != image.get_width() || zcopy->get_height() != image.get_height()) {
-            zcopy = make_zcopy(image);
-        }
-        if (zcopy) {
-            VkClearValue copy_value = {};
-            copy_value.color.float32[0] = depth;
-            c.clear_image(*zcopy, copy_value);
-        }
-    }
-
-    // (in the pass, the depth rule's copy) The copy cleared over rect to depth, as vkCmdClearAttachments clears the
-    // depth attachment there: pcr_zclear.frag over the rectangle, in the critical section with the draws around it
-    void clear_depth_copy(CommandBuffer &c, const Surface &depth_surface, VkRect2D rect, float depth, VkViewport vp) {
-        if (!rule_on_ || !depth_surface.zcopy) {
-            return;
-        }
-        struct {
-            float depth;
-            int32_t layers;
-        } push = {depth, int32_t(depth_surface.zcopy->get_create_info().layers)};
-        c.set_program(zclear_program_);
-        c.set_opaque_state();
-        c.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        c.set_cull_mode(VK_CULL_MODE_NONE);
-        c.set_depth_test(false, false);
-        c.set_stencil_test(false);
-        c.set_blend_enable(false);
-        c.set_color_write_mask(0);
-        c.set_viewport(vp);
-        c.set_scissor(rect);
-        c.set_storage_texture(0, 0, depth_surface.zcopy->get_view());
-        c.push_constants(&push, 0, sizeof(push));
-        c.draw(3);
-        set0_fresh_ = false; // (set 0 is the batches' too: bind_between binds it again)
-    }
-
     // ---- Surfaces ----
-    // (a depth surface's format: the device's with a stencil, or with KF4_PC_DEPTH=unorm D16_UNORM for the GS's 16-bit
-    // Z formats, PSMZ16 and PSMZ16S, and D32F for the others)
-    VkFormat depth_format_for(uint32_t psm) const {
-        if (unorm_on_) {
-            return unorm_16_ && (psm == 0x32 || psm == 0x3A) ? VK_FORMAT_D16_UNORM : VK_FORMAT_D32_SFLOAT;
-        }
-        return depth_format_;
-    }
-
-    ImageHandle make_surface_image(uint32_t width, uint32_t height, bool depth, uint32_t psm) {
-        surface_writes_++; // (same_as_last_clear: a new image, perhaps where a surface's last was)
+    ImageHandle make_surface_image(uint32_t width, uint32_t height, bool depth) {
         ImageCreateInfo info = ImageCreateInfo::render_target(width * scale_[0], height * scale_[1],
-                                                              depth ? depth_format_for(psm) : colour_format);
+                                                              depth ? depth_format_ : colour_format);
         info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                      (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                             : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -1228,6 +1030,9 @@ private:
         }
         info.layout = ImageLayout::General;
         info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+        if (depth && samples_ > 1) {
+            info.samples = VkSampleCountFlagBits(samples_); // (drawn only: never read, so never resolved)
+        }
         ImageHandle image = device_.create_image(info, nullptr);
         if (!image) {
             fprintf(stderr, "[pcr] no image for a %ux%u surface\n", width, height);
@@ -1238,25 +1043,138 @@ private:
     // What a spare image must be to stand for this one (pcr_spares.h)
     static ImageKind kind_of(const Image &image) {
         const ImageCreateInfo &info = image.get_create_info();
-        return {info.width, info.height, uint32_t(info.format), uint32_t(info.samples) | info.layers << 8,
-                uint32_t(info.usage)};
+        return {info.width, info.height, uint32_t(info.format), uint32_t(info.samples), uint32_t(info.usage)};
     }
 
-    // An image for a copy of a surface (copy_surfaces): a spare of its kind, else made as the surface's was
-    ImageHandle copy_image_like(const Image &like, const Surface &s) {
+    // An image for a copy of a surface's `like` (copy_surfaces): a spare of its kind, else made as like was
+    ImageHandle copy_image_like(const Image &like, const Surface &s, bool ms) {
         if (ImageHandle spare = spares_on_ ? spares_->take(kind_of(like)) : ImageHandle()) {
             counts_.surface_copies_into_spares++;
             return spare;
         }
-        return make_surface_image(s.width(), s.height, s.depth, s.psm);
+        return ms ? make_ms_image(like.get_width(), like.get_height()) : make_surface_image(s.width(), s.height, s.depth);
     }
 
-    // A rectangle of a colour surface's pixels (at the canvas's scale) copied into dst at dst_at (outside a render
-    // pass, barriers the caller's)
+    // ---- MSAA: a colour surface's multisampled image (Surface::ms) ----
+    ImageHandle make_ms_image(uint32_t width, uint32_t height) {
+        ImageCreateInfo info = ImageCreateInfo::render_target(width, height, colour_format);
+        info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                     (trace_.on ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u); // (the trace's probe reads it)
+        info.layout = ImageLayout::General;
+        info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+        info.samples = VkSampleCountFlagBits(samples_);
+        ImageHandle image = device_.create_image(info, nullptr);
+        if (!image) {
+            fprintf(stderr, "[pcr] no multisampled image for a %ux%u surface\n", width, height);
+        }
+        return image;
+    }
+
+    // Before a colour surface is drawn into: its multisampled image there and as image is (made, or expanded where
+    // image was written since). False without MSAA (or without memory for it: drawn into image as at 1x).
+    bool ensure_ms(Surface &s) {
+        if (samples_ <= 1 || s.depth) {
+            return false;
+        }
+        if (s.ms && (s.ms->get_width() != s.image->get_width() || s.ms->get_height() != s.image->get_height())) {
+            resolve(s);
+            s.ms.reset();
+        }
+        if (!s.ms) {
+            s.ms = make_ms_image(s.image->get_width(), s.image->get_height());
+            if (!s.ms) {
+                return false;
+            }
+            s.ms_ahead = false;
+            s.ms_behind = true;
+        }
+        if (s.ms_behind) {
+            expand(s, {{0, 0}, {s.image->get_width(), s.image->get_height()}});
+            s.ms_behind = false;
+            counts_msaa_.expands++;
+        }
+        return true;
+    }
+
+    // Before a colour surface's image is read whole (or written where it was drawn): what was drawn into its
+    // multisampled image resolved into it
+    void resolve(Surface &s) {
+        if (!s.ms || !s.ms_ahead) {
+            return;
+        }
+        end_pass();
+        CommandBuffer &c = cmd(GpuWork::copy);
+        full_barrier(c);
+        resolve_rect(c, *s.image, {0, 0, 0}, *s.ms, {0, 0, 0}, {s.image->get_width(), s.image->get_height(), 1});
+        full_barrier(c);
+        s.ms_ahead = false;
+        counts_msaa_.resolves++;
+    }
+
+    void resolve_rect(CommandBuffer &c, const Image &dst, VkOffset3D dst_at, const Image &ms, VkOffset3D src_at,
+                      VkExtent3D extent) {
+        VkImageResolve r = {};
+        r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.dstSubresource = r.srcSubresource;
+        r.srcOffset = src_at;
+        r.dstOffset = dst_at;
+        r.extent = extent;
+        device_.get_device_table().vkCmdResolveImage(c.get_command_buffer(), ms.get_image(), VK_IMAGE_LAYOUT_GENERAL,
+                                                     dst.get_image(), VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    }
+
+    // A rectangle of a colour surface's pixels (at the canvas's scale) copied into dst at dst_at: from its image, or
+    // resolved from its multisampled image when that was drawn since (outside a render pass, barriers the caller's)
     void copy_out(CommandBuffer &c, const Image &dst, VkOffset3D dst_at, const Surface &s, VkOffset3D src_at,
                   VkExtent3D extent) {
+        if (s.ms && s.ms_ahead) {
+            resolve_rect(c, dst, dst_at, *s.ms, src_at, extent);
+            counts_msaa_.rect_resolves++;
+            return;
+        }
         const VkImageSubresourceLayers colour = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         c.copy_image(dst, *s.image, dst_at, src_at, extent, colour, colour);
+    }
+
+    // After a colour surface's image was written over a rectangle (at the canvas's scale): the same pixels into every
+    // sample of its multisampled image, unless that is to be expanded whole anyway (ms_behind)
+    void wrote_image(Surface &s, const VkRect2D &rect) {
+        if (!s.ms || s.ms_behind || rect.extent.width == 0 || rect.extent.height == 0) {
+            return;
+        }
+        expand(s, rect);
+        counts_msaa_.rect_expands++;
+    }
+
+    // image's pixels over rect into every sample of ms (a pass of its own, image read by pcr_expand.frag)
+    void expand(Surface &s, const VkRect2D &rect) {
+        end_pass();
+        CommandBuffer &c = cmd(GpuWork::surface);
+        full_barrier(c);
+        RenderPassInfo rp;
+        rp.num_color_attachments = 1;
+        rp.color_attachments[0] = &s.ms->get_view();
+        rp.load_attachments = 1;
+        rp.store_attachments = 1;
+        rp.render_area = rect;
+        c.begin_render_pass(rp);
+        set0_fresh_ = false;
+        c.set_program(expand_program_);
+        c.set_opaque_state();
+        c.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        c.set_cull_mode(VK_CULL_MODE_NONE);
+        c.set_depth_test(false, false);
+        c.set_stencil_test(false);
+        c.set_blend_enable(false);
+        c.set_color_write_mask(0xF);
+        VkViewport vp = {0, 0, float(s.ms->get_width()), float(s.ms->get_height()), 0, 1};
+        c.set_viewport(vp);
+        c.set_scissor(rect);
+        c.set_texture(0, 0, s.image->get_view(), StockSampler::NearestClamp);
+        c.draw(3);
+        c.end_render_pass();
+        full_barrier(c);
     }
 
     static uint32_t rounded_height(uint32_t height, uint32_t psm) {
@@ -1279,7 +1197,6 @@ private:
     // made no taller starts cleared (under water the copy of the frame and the water's targets let each other go
     // every picture: filled from the uploads each time, 140 pages read and written for nothing)
     Placed colour_surface(uint32_t base_page, uint32_t fbw, uint32_t psm, uint32_t height, bool covered = false) {
-        ZoneScope zone(canvas_colour_surface_zone);
         for (auto &s : colour_) {
             uint32_t x, y;
             if (s->fbw == fbw && s->page_place(base_page, x, y) && x == 0) {
@@ -1313,10 +1230,12 @@ private:
             }
         }
         if (reuse_on_) {
-            made->image = reuse_image(made->width() * scale_[0], made->height * scale_[1]);
+            made->image = reuse_image(made->width() * scale_[0], made->height * scale_[1], made->ms);
+            made->ms_ahead = false;
+            made->ms_behind = bool(made->ms); // (expanded from the image before it is drawn into, as one made)
         }
         if (!made->image) {
-            made->image = make_surface_image(made->width(), made->height, false, made->psm);
+            made->image = make_surface_image(made->width(), made->height, false);
         }
         if (!made->image) {
             return {};
@@ -1371,13 +1290,14 @@ private:
         made->height = height;
         made->depth = true;
         made->used = frame_;
-        made->image = make_surface_image(made->width(), height, true, made->psm);
+        made->image = make_surface_image(made->width(), height, true);
         if (!made->image) {
             return nullptr;
         }
         counts_.surfaces_made++;
         end_pass();
-        clear_depth_image(cmd(GpuWork::surface), *made->image, made->zcopy, 0.0f);
+        VkClearValue zero = {};
+        cmd(GpuWork::surface).clear_image(*made->image, zero, VK_IMAGE_ASPECT_DEPTH_BIT);
         full_barrier(cmd());
         depth_.push_back(std::move(made));
         return depth_.back().get();
@@ -1386,9 +1306,9 @@ private:
     // A depth surface nothing was drawn with for IDLE_DEPTH_VBLANKS vblanks is let go (each vblank, on kf4-pc's canvas:
     // the pump's surfaces are copies of these). The game clears its Z buffer and draws it anew every frame, so a Z
     // buffer left alone that long holds nothing a later frame reads; drawn with again, it is made new, zeros, as a Z
-    // buffer first drawn with is. The boot's and the menus' Z buffers otherwise stayed for the whole of play: at 4x
-    // (with the MSAA 2 the port had then) one the screen's size was 141 MB, held three times (this canvas, the pump's,
-    // the spares) and copied for the pump every game frame (PC_OPTIMIZATION.md, 2026-11-14).
+    // buffer first drawn with is. The boot's and the menus' Z buffers otherwise stayed for the whole of play: at 4x with
+    // MSAA 2 one the screen's size is 141 MB, held three times (this canvas, the pump's, the spares) and copied for the
+    // pump every game frame (PC_OPTIMIZATION.md, 2026-11-14).
     static constexpr uint64_t IDLE_DEPTH_VBLANKS = 600;
     void let_go_of_idle_depth() {
         for (auto it = depth_.begin(); it != depth_.end();) {
@@ -1402,23 +1322,26 @@ private:
         }
     }
 
-    // A colour surface's image kept when it is let go, the oldest dropped past a few: a surface of the same size made
+    // A colour surface's images kept when it is let go, the oldest dropped past a few: a surface of the same size made
     // again takes them (reuse_image). The GPU is done with them by then as with any image the queue used before: the
     // canvas records into one command buffer at a time, everything outside a pass between full barriers.
-    void keep_spare(ImageHandle image) {
+    void keep_spare(ImageHandle image, ImageHandle ms) {
         constexpr size_t SPARE_SURFACES = 6;
         if (spare_surfaces_.size() == SPARE_SURFACES) {
             spare_surfaces_.erase(spare_surfaces_.begin());
         }
-        spare_surfaces_.push_back(std::move(image));
+        spare_surfaces_.push_back({std::move(image), std::move(ms)});
     }
-    // A kept image of this size (in pixels at the canvas's scale) and the colour's format for a surface made.
-    // (apply_colour drops the kept ones too: a live change of precision)
-    ImageHandle reuse_image(uint32_t width, uint32_t height) {
-        surface_writes_++; // (same_as_last_clear)
+    // A kept image of this size (in pixels at the canvas's scale) and the colour's format for a surface made, and its
+    // multisampled image if it had one at the samples drawn now (as made: drawn from the image, expanded, before it is
+    // drawn into). (apply_samples and apply_colour drop the kept ones too: a live change of MSAA or precision)
+    ImageHandle reuse_image(uint32_t width, uint32_t height, ImageHandle &ms) {
         for (auto it = spare_surfaces_.begin(); it != spare_surfaces_.end(); ++it) {
-            if ((*it)->get_width() == width && (*it)->get_height() == height && (*it)->get_format() == colour_format) {
-                ImageHandle image = std::move(*it);
+            if (it->image->get_width() == width && it->image->get_height() == height &&
+                it->image->get_format() == colour_format) {
+                ImageHandle image = std::move(it->image);
+                ms = it->ms && it->ms->get_create_info().samples == VkSampleCountFlagBits(samples_) ? std::move(it->ms)
+                                                                                                    : ImageHandle{};
                 spare_surfaces_.erase(it);
                 counts_.surface_images_reused++;
                 return image;
@@ -1434,7 +1357,7 @@ private:
                     end_pass();
                 }
                 if (reuse_on_ && !(*it)->depth && (*it)->image) {
-                    keep_spare(std::move((*it)->image));
+                    keep_spare(std::move((*it)->image), std::move((*it)->ms));
                 }
                 it = list.erase(it);
             } else {
@@ -1446,34 +1369,46 @@ private:
     // A surface made taller: a new image, the old one's pixels copied in. (The open pass ended whatever it draws
     // into: copies and clears are not allowed in a render pass, and recorded in one, RADV lost the pass's draws.)
     void grow(Surface &s, uint32_t height) {
-        ZoneScope zone(canvas_grow_zone);
         end_pass();
-        ImageHandle bigger = make_surface_image(s.width(), height, s.depth, s.psm);
+        ImageHandle bigger = make_surface_image(s.width(), height, s.depth);
         if (!bigger) {
             return;
         }
+        // (the multisampled image grown with it, its samples copied; without memory for it, resolved and let go: drawn
+        // at 1x until ensure_ms makes one again)
+        ImageHandle bigger_ms;
+        if (s.ms) {
+            bigger_ms = make_ms_image(bigger->get_width(), bigger->get_height());
+            if (!bigger_ms) {
+                resolve(s);
+            }
+        }
         CommandBuffer &c = cmd(GpuWork::surface);
         VkClearValue zero = {};
-        ImageHandle bigger_zcopy;
         if (s.depth) {
-            clear_depth_image(c, *bigger, bigger_zcopy, 0.0f);
+            c.clear_image(*bigger, zero, VK_IMAGE_ASPECT_DEPTH_BIT);
         } else {
             c.clear_image(*bigger, zero);
+        }
+        if (bigger_ms) {
+            c.clear_image(*bigger_ms, zero);
         }
         full_barrier(c);
         VkImageSubresourceLayers layers = {VkImageAspectFlags(s.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0,
                                            0, 1};
         c.copy_image(*bigger, *s.image, {0, 0, 0}, {0, 0, 0}, {s.image->get_width(), s.image->get_height(), 1}, layers,
                      layers);
-        if (bigger_zcopy && s.zcopy) {
-            const VkImageSubresourceLayers all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, s.zcopy->get_create_info().layers};
-            c.copy_image(*bigger_zcopy, *s.zcopy, {0, 0, 0}, {0, 0, 0}, {s.zcopy->get_width(), s.zcopy->get_height(), 1},
-                         all, all);
+        if (bigger_ms) {
+            c.copy_image(*bigger_ms, *s.ms, {0, 0, 0}, {0, 0, 0}, {s.ms->get_width(), s.ms->get_height(), 1}, layers,
+                         layers);
         }
         full_barrier(c);
         s.image = bigger;
-        s.zcopy = bigger_zcopy;
         s.cleared = false;
+        s.ms = bigger_ms;
+        if (!s.ms) {
+            s.ms_ahead = s.ms_behind = false;
+        }
         s.height = height;
     }
 
@@ -1505,6 +1440,7 @@ private:
             full_barrier(c);
             copy_out(c, *grown.image, {0, int32_t(top), 0}, *o, {0, 0, 0}, {o->image->get_width(), height, 1});
             full_barrier(c);
+            wrote_image(grown, {{0, int32_t(top)}, {o->image->get_width(), height}}); // (and into its samples)
         }
         if (!any) {
             return;
@@ -1525,7 +1461,6 @@ private:
     // The surface's pages as the uploads left them (those wholly an upload's): read from the texture store a page
     // at a time, written in at the canvas's scale
     void fill_from_uploads(Surface &s) {
-        ZoneScope zone(canvas_fill_from_uploads_zone);
         if (s.psm != GSN_PSMCT32) {
             return;
         }
@@ -1584,11 +1519,11 @@ private:
         c.blit_image(*s.image, *staged, {dx, dy, 0}, {dw, dh, 1}, {0, 0, 0},
                      {int32_t(dw / scale_[0]), int32_t(dh / scale_[1]), 1}, 0, 0, 0, 0, 1, VK_FILTER_NEAREST);
         full_barrier(c);
+        wrote_image(s, {{dx, dy}, {uint32_t(dw), uint32_t(dh)}});
     }
 
     // An upload into the GS's memory where a colour surface is: its pixels written into the surface too
     void write_upload_into_surfaces(const TransferRegisters &t, std::span<const uint8_t> bytes) {
-        ZoneScope zone(canvas_write_upload_into_surfaces_zone);
         uint32_t dbp = bits(t.bitbltbuf, 32, 14), dbw = bits(t.bitbltbuf, 48, 6), dpsm = bits(t.bitbltbuf, 56, 6);
         uint32_t x = bits(t.trxpos, 32, 11), y = bits(t.trxpos, 48, 11);
         uint32_t w = bits(t.trxreg, 0, 12), h = bits(t.trxreg, 32, 12);
@@ -1620,7 +1555,6 @@ private:
     // A local copy from a colour surface: into the colour surface at the destination (made when there is none),
     // pixel for pixel at the canvas's scale. Formats other than CT32 to CT32 are counted, not made.
     void copy_between_surfaces(const TransferRegisters &t) {
-        ZoneScope zone(canvas_copy_between_surfaces_zone);
         uint32_t sbp = bits(t.bitbltbuf, 0, 14), sbw = bits(t.bitbltbuf, 16, 6), spsm = bits(t.bitbltbuf, 24, 6);
         uint32_t dbp = bits(t.bitbltbuf, 32, 14), dbw = bits(t.bitbltbuf, 48, 6), dpsm = bits(t.bitbltbuf, 56, 6);
         uint32_t sx = bits(t.trxpos, 0, 11), sy = bits(t.trxpos, 16, 11);
@@ -1671,13 +1605,13 @@ private:
         copy_out(c, *to->image, to_at, *from, {int32_t((fx + sx) * scale_[0]), int32_t((fy + sy) * scale_[1]), 0},
                  {cw * scale_[0], ch * scale_[1], 1});
         full_barrier(c);
+        wrote_image(*to, {{to_at.x, to_at.y}, {cw * scale_[0], ch * scale_[1]}});
         counts_.copies_between_surfaces++;
     }
 
     // A rectangle of a colour surface's GS pixels (the middle of each at the canvas's scale) read from the GPU, as
     // RGBA8 (w x h). Waits for the GPU.
     bool read_pixels(Surface &from, uint32_t x, uint32_t y, uint32_t w, uint32_t h, std::vector<uint32_t> &out) {
-        ZoneScope zone(canvas_read_pixels_waits_for_the_gpu_zone);
         ImageCreateInfo info = ImageCreateInfo::render_target(w, h, VK_FORMAT_R8G8B8A8_UNORM);
         info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         info.layout = ImageLayout::General;
@@ -1691,6 +1625,7 @@ private:
         if (!one || !buffer) {
             return false;
         }
+        resolve(from);
         end_pass();
         CommandBuffer &c = cmd(GpuWork::copy);
         full_barrier(c);
@@ -1826,7 +1761,6 @@ private:
     }
 
     BoundTexture bind_texture(const DrawState &s, uint32_t cols, uint32_t rows) {
-        ZoneScope zone(canvas_bind_texture_zone);
         BoundTexture b;
         TextureRegs regs = {s.tex0, s.tex1, s.miptbp1, s.miptbp2, s.clamp};
         uint32_t psm = bits(s.tex0, 20, 6);
@@ -2152,7 +2086,6 @@ private:
 
     // 0xF2: the frame shown (the colour surface at that base page), kept before a picture between draws over it
     void keep_frame(uint32_t base_page) {
-        ZoneScope zone(canvas_keep_frame_zone);
         flush_batch();
         kept_frame_.reset();
         for (auto &s : colour_) {
@@ -2203,7 +2136,6 @@ private:
     }
 
     void evict_textures() {
-        ZoneScope zone(canvas_evict_textures_zone);
         if (textures_.size() >= 4096) {
             for (auto it = textures_.begin(); it != textures_.end();) {
                 it = frame_ - it->second.used > 120 ? textures_.erase(it) : std::next(it);
@@ -2227,7 +2159,6 @@ private:
         struct Run {
             uint32_t first, count, instance;
             uint32_t picture_instance; // (NativeBatch's: no_instance, or the record its pictures between draw it with)
-            uint32_t kind = 0, owner = 0, part = 0; // (NativeBatch's draw: the developers' counters, Counters)
         };
         bool native = false;
         bool native_alpha_is_one = false; // (a native batch: every one of its NativeBatch's alpha_is_one)
@@ -2254,7 +2185,6 @@ private:
         // (a kept walk's batch: its texture's place in the walk's table, Kept::table, and its sampler's in Kept::samplers;
         // no_table: set 1's)
         uint32_t table_at = no_table, sampler_at = 0;
-        uint32_t draw_first = 0, draw_last = 0; // (Canvas::gpu_draw's numbers: the GS draws it holds)
     };
 
     // The batch's shader state, for the profiler's GPU time by state (port_profile_gpu_detail; 0 when off)
@@ -2402,8 +2332,6 @@ private:
     }
 
     void draw_again(const Kept &walk, const Between &between) {
-        surface_writes_++; // (same_as_last_clear)
-        ZoneScope zone(canvas_draw_again_zone);
         flush_batch();
         between_ = &between;
         walk_vertices_ = walk.vertices.get();
@@ -2426,7 +2354,6 @@ private:
     // PERFORMANCE.md). Called once, before the walk is handed out (it is not changed after); without memory the
     // GPU can map, the batches are copied at each draw as before. KF4_PC_WALK_VERTICES=0: never (to compare).
     void put_vertices_on_gpu(Kept &walk) const {
-        ZoneScope zone(canvas_put_vertices_on_gpu_zone);
         // (a batch copied from another walk, drawn again while this one was kept, names its place in that one's)
         size_t count = 0;
         for (Batch &b : walk.batches) {
@@ -2438,7 +2365,7 @@ private:
             return;
         }
         BufferCreateInfo info = {};
-        info.domain = BufferDomain::LinkedDeviceHost;
+        info.domain = BufferDomain::LinkedDeviceHostPreferDevice;
         info.size = VkDeviceSize(count) * sizeof(Vertex);
         info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
         BufferHandle buffer = device_.create_buffer(info, nullptr);
@@ -2464,7 +2391,6 @@ private:
     // into a set 1 of its own. Called once, before the walk is handed out, as put_vertices_on_gpu.
     // KF4_PC_BINDLESS=0: never (to compare).
     void put_cluts_on_gpu(Kept &walk) const {
-        ZoneScope zone(canvas_put_cluts_on_gpu_zone);
         walk.cluts.reset();
         std::vector<uint32_t> colours;
         std::unordered_map<uint64_t, uint32_t> found; // (a CLUT's hash: its first colour)
@@ -2507,7 +2433,6 @@ private:
     // Called once, before the walk is handed out, as put_vertices_on_gpu. A batch whose sampler finds no room (more
     // than 15 in a walk) keeps set 1's. KF4_PC_BINDLESS=0: never (to compare).
     void put_table_on_gpu(Kept &walk) const {
-        ZoneScope zone(canvas_put_table_on_gpu_zone);
         walk.table = {};
         walk.samplers.fill(nullptr);
         walk.samplers[0] = &device_.get_stock_sampler(StockSampler::NearestClamp);
@@ -2558,19 +2483,22 @@ private:
         ImageHandle kept_frame;
         uint32_t kept_page = 0;
         std::array<uint32_t, 2> scale = {1, 1};
+        uint32_t samples = 1;
+        bool cutout_aa = false;
         int mode_2d = GSN_2D_PS2;         // (read as each batch is drawn: the pump's canvas has no set_2d of its own)
         // (where the canvas that takes the copies puts the images it lets go for them: the copying canvas's spares)
         std::shared_ptr<SpareImages<ImageHandle>> spares;
     };
 
     std::unique_ptr<Copies> copy_surfaces() {
-        ZoneScope zone(canvas_copy_surfaces_for_the_pump_zone);
         flush_batch();
         end_pass();
         auto copies = std::make_unique<Copies>();
         copies->kept_frame = kept_frame_; // (never written: a 0xF2 makes a new one)
         copies->kept_page = kept_page_;
         copies->scale = scale_;
+        copies->samples = samples_;
+        copies->cutout_aa = cutout_aa_;
         copies->mode_2d = mode_2d_;
         copies->spares = spares_on_ ? spares_ : nullptr;
         CommandBuffer &c = cmd(GpuWork::copy);
@@ -2579,7 +2507,7 @@ private:
             for (const auto &s : *list) {
                 // (into the images the pump's canvas let go at its last frame, where they are of the same kind: what a
                 // spare held is written over, or made again from the other image before it is read, as a new image's)
-                ImageHandle image = copy_image_like(*s->image, *s);
+                ImageHandle image = copy_image_like(*s->image, *s, false);
                 if (!image) {
                     continue; // (the pump makes it again, as a surface it never had)
                 }
@@ -2588,22 +2516,24 @@ private:
                                                           : VK_IMAGE_ASPECT_DEPTH_BIT;
                 const VkImageSubresourceLayers layers = {aspect, 0, 0, 1};
                 VkExtent3D extent = {s->image->get_width(), s->image->get_height(), 1};
-                if (!(knock_ && strstr(knock_, "copies"))) {
-                    c.copy_image(*image, *s->image, {0, 0, 0}, {0, 0, 0}, extent, layers, layers);
-                }
-                // (the depth rule's copy with it)
-                ImageHandle zcopy;
-                if (s->zcopy) {
-                    zcopy = make_zcopy(*s->image);
-                    if (!zcopy) {
+                // (MSAA: the image and the multisampled one each copied only where it is not to be made again from the
+                // other: an image behind its samples is resolved before it is read, samples behind expanded)
+                ImageHandle ms;
+                if (s->ms) {
+                    ms = copy_image_like(*s->ms, *s, true);
+                    if (!ms) {
                         continue;
                     }
-                    const VkImageSubresourceLayers all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, s->zcopy->get_create_info().layers};
-                    c.copy_image(*zcopy, *s->zcopy, {0, 0, 0}, {0, 0, 0}, extent, all, all);
+                    if (!s->ms_behind && !(knock_ && strstr(knock_, "copies"))) {
+                        c.copy_image(*ms, *s->ms, {0, 0, 0}, {0, 0, 0}, extent, layers, layers);
+                    }
+                }
+                if ((!s->ms || !s->ms_ahead) && !(knock_ && strstr(knock_, "copies"))) {
+                    c.copy_image(*image, *s->image, {0, 0, 0}, {0, 0, 0}, extent, layers, layers);
                 }
                 auto copy = std::make_unique<Surface>(*s);
                 copy->image = std::move(image);
-                copy->zcopy = std::move(zcopy);
+                copy->ms = std::move(ms);
                 (s->depth ? copies->depth : copies->colour).push_back(std::move(copy));
                 counts_.surfaces_copied++;
             }
@@ -2614,8 +2544,6 @@ private:
     }
 
     void start_from(Copies &copies) {
-        surface_writes_++; // (same_as_last_clear)
-        ZoneScope zone(canvas_start_from_zone);
         flush_batch();
         end_pass();
         if (copies.spares) {
@@ -2625,7 +2553,7 @@ private:
             std::vector<std::pair<ImageKind, ImageHandle>> let_go;
             for (auto *list : {&colour_, &depth_}) {
                 for (auto &s : *list) {
-                    for (ImageHandle *image : {&s->image, &s->zcopy}) {
+                    for (ImageHandle *image : {&s->image, &s->ms}) {
                         if (*image) {
                             ImageKind kind = kind_of(**image);
                             let_go.emplace_back(kind, std::move(*image));
@@ -2640,6 +2568,8 @@ private:
         kept_frame_ = std::move(copies.kept_frame);
         kept_page_ = copies.kept_page;
         scale_ = pending_scale_ = copies.scale;
+        samples_ = pending_samples_ = copies.samples;
+        cutout_aa_ = copies.cutout_aa;
         mode_2d_ = copies.mode_2d;
         replaying_ = kept_reads_ = false;
         // (the surfaces are kf4-pc's, its store's uploads not here: this canvas only draws kept walks again, whose
@@ -2652,8 +2582,6 @@ private:
     static constexpr uint32_t batches_a_submit = 128;
 
     void draw_again_alone(const Kept &walk, const Between &between, bool picture_follows) {
-        surface_writes_++; // (same_as_last_clear)
-        ZoneScope zone(canvas_draw_again_alone_zone);
         flush_batch();
         between_ = &between;
         walk_vertices_ = walk.vertices.get();
@@ -2925,11 +2853,6 @@ private:
                             v.kicks[i] = v.kicks[i] - native_kick_base + t.kicks;
                         }
                     }
-                    for (int j = 0; j < 2; j++) {
-                        if (v.other_kick[j] != no_kick && v.other_kick[j] >= native_kick_base) {
-                            v.other_kick[j] = v.other_kick[j] - native_kick_base + t.kicks;
-                        }
-                    }
                 }
             }
         }
@@ -3023,7 +2946,6 @@ private:
 
     // (drawn from where the walk keeps it: a copy only for a surface's texture, made again)
     void make_again(const Kept &walk, const KeptBatch &step) {
-        ZoneScope zone(canvas_make_again_zone);
         flush_batch();
         const Batch &kept = walk.batches[step.index];
         if (kept.texture.src != SRC_SURFACE) {
@@ -3035,7 +2957,6 @@ private:
         draw_made_again(b);
     }
     void draw_made_again(const Batch &b) {
-        ZoneScope zone(canvas_draw_made_again_zone);
         if (b.vertices.empty() && b.runs.empty()) {
             return;
         }
@@ -3104,7 +3025,6 @@ private:
         batch_.boxes.clear();
         batch_.sprites = true;
         batch_.shader_blend = shader_blend_on_ && !choose_blend(s.alpha, bits(s.prim, 6, 1) != 0).supported;
-        batch_.draw_first = batch_.draw_last = gpu_draw_;
         if (bits(s.prim, 4, 1)) {
             batch_.texture = bind_texture(s, cols, rows);
             if (batch_.texture.src == SRC_INDEX) {
@@ -3185,19 +3105,22 @@ private:
             if (!std::isfinite(lo) || !std::isfinite(hi)) {
                 return;
             }
-            // (on an axis that REPEATs, the GS reads the coordinates wrapped: a primitive whose texels lie a whole
-            // number of the texture's sizes off it, as the main menu's ailment icon at V 97-129 of 64 rows, moved by
-            // them onto it, the same texels read. Clamped where it was, its rect was the last row alone, and the
-            // cubic read that row down the whole icon)
-            float periods = std::floor((lo + hi) * 0.5f / size[a]);
-            if (bits(batch_.state.clamp, a * 2, 2) == 0 && periods != 0.0f && std::fabs(periods) < 65536.0f) {
-                float by = periods * size[a];
-                for (size_t k = 0; k < count; k++) {
-                    float &c = a ? v[k].t : v[k].s;
-                    c -= fst ? by : periods * v[k].q;
+            if (bits(batch_.state.clamp, a * 2, 2) == 0 && size[a] > 0.0f) {
+                float period = std::floor((lo + 0.5f) / size[a]) * size[a];
+                if (period != 0.0f && hi - period <= size[a] + 4.0f) {
+                    if (batch_.moved || batch_.numbered) {
+                        return;
+                    }
+                    lo -= period;
+                    hi -= period;
+                    for (size_t k = 0; k < count; k++) {
+                        float &coord = a ? v[k].t : v[k].s;
+                        coord -= fst ? period : (period / size[a]) * v[k].q;
+                    }
                 }
-                lo -= by;
-                hi -= by;
+            }
+            if (lo < -1.0f || hi > size[a] + 1.0f) {
+                return;
             }
             // (the GS's texel coordinates have 4 bits of fraction: within a sixteenth of a whole number, on it)
             float first = std::clamp(std::floor(lo + 1.0f / 32.0f), 0.0f, size[a] - 1.0f);
@@ -3318,8 +3241,12 @@ private:
         if (bits(batch_.state.prim, 4, 1)) {
             Vertex pair[2] = {va, vb};
             texel_rect(pair, 2, fst);
-            va = pair[0]; // (its rect, and its coordinates moved onto the texture where they repeat)
-            vb = pair[1];
+            va.s = pair[0].s;
+            va.t = pair[0].t;
+            vb.s = pair[1].s;
+            vb.t = pair[1].t;
+            memcpy(va.rect, pair[0].rect, sizeof(va.rect));
+            memcpy(vb.rect, pair[1].rect, sizeof(vb.rect));
         }
         Vertex c = va, d = va;
         c.x = vb.x;
@@ -3372,7 +3299,6 @@ private:
     }
 
     void flush_batch() {
-        ZoneScope zone(canvas_flush_batch_zone);
         if (!batch_open_) {
             return;
         }
@@ -3388,6 +3314,36 @@ private:
         batch_.arena.reset();
         batch_.records.reset();
         batch_.triangles.reset();
+    }
+
+    // Cut-out AA: whether a batch is a cut-out, shaded at every sample of a multisampled target. A cut-out is textured
+    // with the texture's alpha (TCC) and alpha-tested, and the alphas it can make fall on both sides of the test: the
+    // netting, foliage, fences and grates, whose edges inside a primitive are where the texture's alpha crosses AREF.
+    // Shaded once a pixel, a pixel is in or out whole; shaded at each sample, each sample is textured and tested at its
+    // own place. The alphas it can make: the texture's least and most (known for a texture the GPU's sampler reads,
+    // else any), by the texture function with the vertices' alphas (a GIF batch's; a native batch's taken as 0x80).
+    // Not the 2D (FST: sprites, the HUD, the menus), which covers whole pixels.
+    bool is_cutout(const Batch &b) const {
+        const DrawState &s = b.state;
+        if (!cutout_aa_ || !bits(s.prim, 4, 1) || !b.texture.ok || !bits(s.tex0, 34, 1) || bits(s.prim, 8, 1) ||
+            !bits(s.test, 0, 1)) {
+            return false;
+        }
+        auto [lo, hi] = alpha_range(b);
+        uint32_t atst = bits(s.test, 1, 3), ref = bits(s.test, 4, 8);
+        switch (atst) {
+        case 2: // LESS
+        case 5: // GEQUAL
+            return lo < ref && hi >= ref;
+        case 3: // LEQUAL
+        case 6: // GREATER
+            return lo <= ref && hi > ref;
+        case 4: // EQUAL
+        case 7: // NOTEQUAL
+            return lo <= ref && ref <= hi && lo < hi;
+        default: // NEVER, ALWAYS
+            return false;
+        }
     }
 
     // The least and most alpha a batch's pixels can have, before the alpha test: its vertices' (a native batch's taken as
@@ -3466,13 +3422,16 @@ private:
                 continue;
             }
             uint32_t zmax = o->psm == 0x30 ? 0xFFFFFFFFu : o->psm == 0x31 ? 0xFFFFFFu : 0xFFFFu;
+            float zscale = o->psm == 0x30 ? 1.0f / 4294967296.0f : 1.0f / 16777216.0f; // (pcr_prim.vert's depth)
             if (o->cleared && o->cleared_z == std::min(z, zmax)) {
                 continue; // (as the clear before left it: the frame's two contexts clear one after the other)
             }
+            VkClearValue value = {};
+            value.depthStencil.depth = float(std::min(z, zmax)) * zscale;
             end_pass();
             CommandBuffer &c = cmd(GpuWork::surface);
             full_barrier(c);
-            clear_depth_image(c, *o->image, o->zcopy, depth_of(z, o->psm));
+            c.clear_image(*o->image, value, VK_IMAGE_ASPECT_DEPTH_BIT);
             full_barrier(c);
             o->cleared = true;
             o->cleared_z = std::min(z, zmax);
@@ -3554,7 +3513,7 @@ private:
             return;
         }
         BufferCreateInfo info = {};
-        info.domain = BufferDomain::LinkedDeviceHost;
+        info.domain = BufferDomain::LinkedDeviceHostPreferDevice;
         info.size = n * (sizeof(PrimPush) + sizeof(VkDrawIndirectCommand)) + triangles * sizeof(MergedTriangle);
         info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
         runs_.buffer = device_.create_buffer(info, nullptr);
@@ -3746,298 +3705,11 @@ private:
         return c == 0 && vertices_known && alpha_range(b).lo >= 0x80;
     }
 
-    // (the developers' counters' records: Counters below)
-    struct CountSlot {
-        uint32_t draw = 0, v = 0, kind = 0, owner = 0, part = 0, record = 0, triangles = 0, fbp = 0;
-        uint64_t test = 0, alpha = 0, tex0 = 0, zbuf = 0;
-        uint32_t prim = 0;
-        bool decal = false, covers = false, layer = false, sprites = false;
-        uint8_t passes = 0;
-    };
-    struct CountQuery {
-        uint32_t v = 0, fbp = 0, pixels = 0;
-        bool date = false, from_surface = false, decal = false, blended = false;
-    };
-    struct CountFrame {
-        BufferHandle buffer; // (the slots' counters: 3 uvec4 a slot after a head of 16 bytes, pcr_prim.h's u_trace)
-        VkQueryPool pool = VK_NULL_HANDLE;
-        Fence fence;
-        uint64_t vblank = 0;
-        std::vector<CountSlot> slots;
-        std::vector<CountQuery> queries;
-        bool pending = false;
-    };
-
-
-    // ---- Developers' counters (Counters below) ----
-    void start_counters() {
-        const char *ties = getenv("KF4_PC_TIES"), *overdraw = getenv("KF4_PC_OVERDRAW");
-        if (ties && *ties) {
-            if (!rule_on_) {
-                fprintf(stderr, "[pcr] KF4_PC_TIES: the tie counter needs the depth rule; not counted\n");
-            } else if (!(ties_out_ = fopen(ties, "w"))) {
-                fprintf(stderr, "[pcr] KF4_PC_TIES: cannot write %s\n", ties);
-            }
-        }
-        if (overdraw && *overdraw) {
-            if (!device_.get_device_features().enabled_features.pipelineStatisticsQuery) {
-                fprintf(stderr, "[pcr] KF4_PC_OVERDRAW: this GPU has no pipeline statistics queries; not counted\n");
-            } else if (!device_.get_device_features().vk12_features.hostQueryReset) {
-                fprintf(stderr, "[pcr] KF4_PC_OVERDRAW: no host query reset; not counted\n");
-            } else if (!(overdraw_out_ = fopen(overdraw, "w"))) {
-                fprintf(stderr, "[pcr] KF4_PC_OVERDRAW: cannot write %s\n", overdraw);
-            }
-        }
-        if (const char *at = getenv("KF4_PC_TIES_AT")) {
-            for (const char *p = at; *p;) {
-                char *end = nullptr;
-                unsigned long long v = strtoull(p, &end, 10);
-                if (end == p) {
-                    break;
-                }
-                ties_at_.push_back(v);
-                p = *end ? end + 1 : end;
-            }
-            std::sort(ties_at_.begin(), ties_at_.end());
-        }
-        ties_order_ = getenv("KF4_PC_TIES_ORDER") && strcmp(getenv("KF4_PC_TIES_ORDER"), "0") != 0;
-        if (ties_out_) {
-            fprintf(ties_out_, "# KF4_PC_TIES (pcr_canvas.cpp's Counters): V vblank slots tested passed equal behind ahead "
-                               "lost near_lost near_won; W vblank v (the program: 0 GIF, 1 000, 2 280, 3 700, 4 ripple) tested passed "
-                               "equal behind ahead lost near_lost near_won; T vblank slot draw v kind owner part record decal covers layer "
-                               "sprites passes test alpha prim tex0 zbuf fbp triangles tested passed equal behind ahead "
-                               "lost near_lost near_won zmin zmax\n");
-        }
-        if (overdraw_out_) {
-            fprintf(overdraw_out_, "# KF4_PC_OVERDRAW (pcr_canvas.cpp's Counters): Q vblank v fbp pixels date "
-                                   "from_surface decal blended batches invocations\n");
-        }
-        if (!ties_out_ && !overdraw_out_) {
-            return;
-        }
-        auto &table = device_.get_device_table();
-        for (CountFrame &f : count_frames_) {
-            if (ties_out_) {
-                BufferCreateInfo info = {};
-                info.domain = BufferDomain::CachedHost;
-                info.size = 16 + VkDeviceSize(count_slots) * 48;
-                info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-                f.buffer = device_.create_buffer(info, nullptr);
-                reset_count_buffer(f);
-            }
-            if (overdraw_out_) {
-                VkQueryPoolCreateInfo q = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-                q.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
-                q.queryCount = count_queries;
-                q.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
-                table.vkCreateQueryPool(device_.get_device(), &q, nullptr, &f.pool);
-                table.vkResetQueryPool(device_.get_device(), f.pool, 0, count_queries);
-            }
-        }
-        fprintf(stderr, "[pcr] developers' counters on:%s%s\n", ties_out_ ? " ties (KF4_PC_TIES)" : "",
-                overdraw_out_ ? " overdraw (KF4_PC_OVERDRAW)" : "");
-    }
-
-    void reset_count_buffer(CountFrame &f) {
-        auto *words = static_cast<uint32_t *>(device_.map_host_buffer(*f.buffer, MEMORY_ACCESS_WRITE_BIT));
-        if (!words) {
-            return;
-        }
-        size_t n = std::max<size_t>(f.slots.size(), f.pending ? 0 : count_slots);
-        memset(words, 0, 16 + n * 48);
-        for (size_t i = 0; i < n; i++) {
-            words[4 + i * 12 + 8] = 0xFFFFFFFFu; // (the Z range's least: atomicMin)
-        }
-        device_.unmap_host_buffer(*f.buffer, MEMORY_ACCESS_WRITE_BIT);
-    }
-
-    bool counting() const {
-        return ties_out_ || overdraw_out_;
-    }
-
-    // A slot for a batch's draw (or one run of a native batch's), or trace_.draw where there is none
-    uint32_t count_slot(const Batch &b, const Batch::Run *run, uint32_t v, bool layer, int pass_count) {
-        CountFrame &f = count_frames_[count_at_];
-        if (f.slots.size() >= count_slots) {
-            return trace_.draw;
-        }
-        CountSlot slot;
-        const DrawState &s = b.state;
-        slot.draw = b.draw_first;
-        slot.v = v;
-        if (run) {
-            slot.kind = run->kind;
-            slot.owner = run->owner;
-            slot.part = run->part;
-            slot.record = run->instance;
-            slot.triangles = run->count;
-        } else {
-            slot.triangles = uint32_t(b.vertices.size());
-        }
-        slot.fbp = bits(s.frame, 0, 9);
-        slot.test = s.test;
-        slot.alpha = s.alpha;
-        slot.tex0 = s.tex0;
-        slot.zbuf = s.zbuf;
-        slot.prim = uint32_t(s.prim);
-        slot.decal = is_decal(b);
-        slot.covers = blend_covers(b);
-        slot.layer = layer;
-        slot.sprites = b.sprites && !b.native;
-        slot.passes = uint8_t(pass_count);
-        f.slots.push_back(slot);
-        return uint32_t(f.slots.size() - 1) | count_bit;
-    }
-
-    // Each vblank (after the frame's submit): the frame's counts fenced, the ring moved on, and the frame drawn
-    // count_ring - 1 vblanks ago written once the GPU is done with it
-    void count_vblank(uint64_t game_vblank) {
-        if (!counting()) {
-            return;
-        }
-        CountFrame &f = count_frames_[count_at_];
-        f.vblank = game_vblank != UINT64_MAX ? game_vblank : frame_;
-        if (!f.slots.empty() || !f.queries.empty()) {
-            f.fence.reset();
-            device_.submit_empty(CommandBuffer::Type::Generic, &f.fence, nullptr);
-            f.pending = true;
-        }
-        count_at_ = (count_at_ + 1) % count_ring;
-        take_counts(count_frames_[count_at_]);
-        // (the last vblank KF4_PC_TIES_AT asks for: everything written now, the run may end before the ring comes round)
-        if (!ties_at_.empty() && f.vblank == ties_at_.back()) {
-            for (uint32_t i = 1; i < count_ring; i++) {
-                take_counts(count_frames_[(count_at_ + i) % count_ring]);
-            }
-            fflush(ties_out_ ? ties_out_ : overdraw_out_);
-            if (overdraw_out_) {
-                fflush(overdraw_out_);
-            }
-        }
-    }
-
-    void take_counts(CountFrame &f) {
-        if (f.pending) {
-            if (f.fence) {
-                GpuWait wait(hang_notes_, "the developers' counters' fence", hang_clock_s());
-                f.fence->wait();
-            }
-            write_counts(f);
-        }
-        if (f.buffer && (f.pending || !f.slots.empty())) {
-            reset_count_buffer(f);
-        }
-        if (f.pool && !f.queries.empty()) {
-            device_.get_device_table().vkResetQueryPool(device_.get_device(), f.pool, 0, uint32_t(f.queries.size()));
-        }
-        f.slots.clear();
-        f.queries.clear();
-        f.pending = false;
-        f.fence.reset();
-    }
-
-    void write_counts(const CountFrame &f) {
-        if (ties_out_ && f.buffer) {
-            auto *words = static_cast<const uint32_t *>(device_.map_host_buffer(*f.buffer, MEMORY_ACCESS_READ_BIT));
-            if (words) {
-                bool detail = ties_at_.empty() || std::binary_search(ties_at_.begin(), ties_at_.end(), f.vblank);
-                uint64_t total[8] = {}, by_program[5][8] = {};
-                for (size_t i = 0; i < f.slots.size(); i++) {
-                    const uint32_t *c = words + 4 + i * 12;
-                    for (int k = 0; k < 8; k++) {
-                        total[k] += c[k];
-                        by_program[std::min<uint32_t>(f.slots[i].v, 4)][k] += c[k];
-                    }
-                    bool ties = c[2] | c[3] | c[4] | c[5] | c[6] | c[7];
-                    if (!detail || c[0] == 0 || !(ties || ties_order_)) {
-                        continue;
-                    }
-                    const CountSlot &k = f.slots[i];
-                    float zmin, zmax;
-                    memcpy(&zmin, &c[8], 4);
-                    memcpy(&zmax, &c[9], 4);
-                    fprintf(ties_out_,
-                            "T %llu %zu %u %u %u %08x %u %08x %d %d %d %d %d %08llx %010llx %03x %016llx %011llx %u %u "
-                            "%u %u %u %u %u %u %u %u %.1f %.1f\n",
-                            (unsigned long long)f.vblank, i, k.draw, k.v, k.kind, k.owner, k.part, k.record, k.decal,
-                            k.covers, k.layer, k.sprites, k.passes, (unsigned long long)k.test,
-                            (unsigned long long)k.alpha, k.prim, (unsigned long long)k.tex0,
-                            (unsigned long long)k.zbuf, k.fbp, k.triangles, c[0], c[1], c[2], c[3], c[4], c[5], c[6],
-                            c[7], double(zmin), double(zmax));
-                }
-                for (uint32_t v = 0; v < 5; v++) {
-                    const uint64_t *c = by_program[v];
-                    if (c[0]) {
-                        fprintf(ties_out_, "W %llu %u %llu %llu %llu %llu %llu %llu %llu %llu\n",
-                                (unsigned long long)f.vblank, v, (unsigned long long)c[0], (unsigned long long)c[1],
-                                (unsigned long long)c[2], (unsigned long long)c[3], (unsigned long long)c[4],
-                                (unsigned long long)c[5], (unsigned long long)c[6], (unsigned long long)c[7]);
-                    }
-                }
-                fprintf(ties_out_, "V %llu %zu %llu %llu %llu %llu %llu %llu %llu %llu\n", (unsigned long long)f.vblank,
-                        f.slots.size(), (unsigned long long)total[0], (unsigned long long)total[1],
-                        (unsigned long long)total[2], (unsigned long long)total[3], (unsigned long long)total[4],
-                        (unsigned long long)total[5], (unsigned long long)total[6], (unsigned long long)total[7]);
-                device_.unmap_host_buffer(*f.buffer, MEMORY_ACCESS_READ_BIT);
-            }
-        }
-        if (overdraw_out_ && f.pool && !f.queries.empty()) {
-            std::vector<uint64_t> results(f.queries.size());
-            VkResult r = device_.get_device_table().vkGetQueryPoolResults(
-                device_.get_device(), f.pool, 0, uint32_t(f.queries.size()), results.size() * sizeof(uint64_t),
-                results.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-            if (r == VK_SUCCESS) {
-                struct Sum {
-                    uint64_t batches = 0, invocations = 0;
-                };
-                std::map<std::array<uint32_t, 7>, Sum> sums;
-                for (size_t i = 0; i < f.queries.size(); i++) {
-                    const CountQuery &q = f.queries[i];
-                    Sum &sum = sums[{q.v, q.fbp, q.pixels, q.date, q.from_surface, q.decal, q.blended}];
-                    sum.batches++;
-                    sum.invocations += results[i];
-                }
-                for (const auto &[k, sum] : sums) {
-                    fprintf(overdraw_out_, "Q %llu %u %03x %u %u %u %u %u %llu %llu\n", (unsigned long long)f.vblank,
-                            k[0], k[1], k[2], k[3], k[4], k[5], k[6], (unsigned long long)sum.batches,
-                            (unsigned long long)sum.invocations);
-                }
-            }
-        }
-    }
-
-    // At the end: what is left counted written
-    void end_counters() {
-        if (!counting()) {
-            return;
-        }
-        for (uint32_t i = 0; i < count_ring; i++) {
-            count_at_ = (count_at_ + 1) % count_ring;
-            take_counts(count_frames_[count_at_]);
-        }
-        for (CountFrame &f : count_frames_) {
-            if (f.pool) {
-                device_.get_device_table().vkDestroyQueryPool(device_.get_device(), f.pool, nullptr);
-                f.pool = VK_NULL_HANDLE;
-            }
-        }
-        if (ties_out_) {
-            fclose(ties_out_);
-            ties_out_ = nullptr;
-        }
-        if (overdraw_out_) {
-            fclose(overdraw_out_);
-            overdraw_out_ = nullptr;
-        }
-    }
-
-
     // A batch drawn (the open one, or a kept walk's again); the batch is not changed
     // (exact Z, a native batch) Room for its triangles' planes in the plane pass, an entry a triangle written:
     // run_plane_at_ each of its runs' plane_at and batch_planes_ its first plane (no_plane: none). True: a new chunk
     // of planes (a run bound to the last ends before this batch binds it)
-    bool room_for_planes(const Batch &b, uint32_t place_x, uint32_t place_y) {
-        ZoneScope zone(canvas_room_for_planes_zone);
+    bool room_for_planes(const Batch &b, uint32_t place_x, uint32_t place_y, bool ms) {
         run_plane_at_.assign(b.runs.size(), no_plane);
         batch_planes_ = no_plane;
         uint32_t n = 0;
@@ -4052,7 +3724,7 @@ private:
             return false;
         }
         uint32_t place = (place_x & 0xFFFFu) | place_y << 16;
-        uint32_t scale = scale_[0] | scale_[1] << 8;
+        uint32_t scale = scale_[0] | scale_[1] << 8 | (ms ? plane_entry_msaa : 0u);
         PlaneEntry *e = room.entries;
         uint32_t at = room.first;
         for (size_t i = 0; i < b.runs.size(); i++) {
@@ -4076,23 +3748,11 @@ private:
                 uint32_t at = i < run_plane_at_.size() ? run_plane_at_[i] : no_plane;
                 c.push_constants(&at, offsetof(PrimPush, plane_at), sizeof(at));
             }
-            if (i < run_count_slot_.size()) {
-                // (developers' tie counter: the run's slot)
-                c.push_constants(&run_count_slot_[i], offsetof(PrimPush, trace_draw), sizeof(uint32_t));
-            }
             c.draw(r.count * 3, 1, r.first * 3, r.instance);
         }
     }
 
     void draw_batch(const Batch &b) {
-        ZoneScope zone(canvas_draw_batch_zone);
-        // (KF4_GPU_DRAWS: what this records is for the batch's draws, its copies too; the draw sent next after)
-        times_.set_draws(b.draw_first, b.draw_last);
-        struct DrawsBack {
-            GpuTimes &times;
-            uint32_t next;
-            ~DrawsBack() { times.set_draws(next, next); }
-        } draws_back{times_, gpu_draw_};
         const DrawState &s = b.state;
         counts_.batches++;
         uint32_t fbp = bits(s.frame, 0, 9), fbw = bits(s.frame, 16, 6), fpsm = bits(s.frame, 24, 6);
@@ -4144,7 +3804,7 @@ private:
         // (a surface as tall as what is drawn in it, not its scissor: the game's scissors run past small targets, onto
         // the targets below them)
         uint32_t height = uint32_t(std::clamp(std::min(b.y1, int32_t(scay1)) + 1, 1, 2048));
-        Placed placed = colour_surface(fbp, fbw, fpsm == GSN_PSMCT24 ? uint32_t(GSN_PSMCT32) : fpsm, height);
+        Placed placed = colour_surface(fbp, fbw, fpsm == GSN_PSMCT24 ? GSN_PSMCT32 : fpsm, height);
         Surface *colour = placed.surface;
         if (!colour) {
             return;
@@ -4163,6 +3823,28 @@ private:
                 grow(*depth, colour->height);
             }
         }
+        if ((s.frame >> 32) != 0xFFFFFFFFu) {
+            uint32_t fbp_end = fbp + std::max(1u, fbw) * ((height + page_rows(fpsm) - 1) / page_rows(fpsm));
+            for (auto it = depth_.begin(); it != depth_.end();) {
+                Surface *d = it->get();
+                if (d != depth && d->used < frame_ && d->base_page >= fbp && d->base_page < fbp_end) {
+                    if (pass_depth_ == d) {
+                        end_pass();
+                    }
+                    it = depth_.erase(it);
+                    counts_idle_depth_let_go_++;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        // MSAA: drawn into the colour surface's multisampled image (and its depth surface's, made at the samples); DATE
+        // by the stencil only where each sample can be read (pcr_date_ms.frag), else by a copy
+        bool ms = ensure_ms(*colour);
+        if (depth && uint32_t(depth->image->get_create_info().samples) != (ms ? samples_ : 1u)) {
+            depth = nullptr; // (no multisampled image for the colour: no memory)
+        }
+        date_stencil = date_stencil && (!ms || sample_shading_);
         zte = zte && depth != nullptr;
         zwrite = zwrite && zte;
         if (zwrite && ztst == 1) {
@@ -4180,21 +3862,6 @@ private:
                    std::min(int32_t(scay1), int32_t(colour->height) - 1 - int32_t(placed.y))};
         }
         date_stencil = date_stencil && depth != nullptr;
-        // (developers' KF4_PC_PLAIN_WORLD: the world's batch into the plain images instead)
-        bool plain_batch = false;
-        if (plain_on_ && b.native && b.program != NativeProgram::ripple && !date && !b.shader_blend &&
-            colour->psm == GSN_PSMCT32 && colour->width() >= 640 &&
-            !(bits(s.prim, 4, 1) != 0 && b.texture.ok && b.texture.src == SRC_SURFACE)) {
-            if (!plain_images_) {
-                plain_batch = true;
-                counts_plain_++;
-            } else if (Surface *plain = plain_surfaces(*colour)) {
-                colour = plain;
-                depth = depth ? plain_depth_.get() : nullptr;
-                plain_batch = true;
-                counts_plain_++;
-            }
-        }
         // (KF4_PC_STENCIL=0: the destination as it is before the draw, which the shader reads: a copy, as the draw
         // writes it)
         ImageHandle dest_copy;
@@ -4220,9 +3887,6 @@ private:
         }
         // (a run open, Runs: these calls record nothing, so it is left open; the GPU's timing of it may land in this
         // batch's)
-        // (same_as_last_clear: a batch that gets this far may write; one left out above wrote nothing, and what came
-        // before here wrote other surfaces than its own, clear_depth_aliases, or made images, counted where made)
-        surface_writes_++;
         times_.begin_draw(cmd_keeping_run(), batch_work(b),
                           batch_state_key(b, zte, zwrite, ztst, date, date_stencil, pass_count));
         begin_pass(*colour, depth, date_stencil ? PassReads::target : PassReads::nothing);
@@ -4237,21 +3901,15 @@ private:
         VkRect2D scissor_px = {{sx0, sy0}, {uint32_t(sx1 - sx0), uint32_t(sy1 - sy0)}};
         // (a clear drawn as a rectangle: cleared, vkCmdClearAttachments, the same pixels without the draw's shader)
         VkClearRect clear_rect;
-        bool clear_z_only = false;
-        bool clear = as_clear(b, *colour, placed, zte, zwrite, ztst, date, passes[0], pass_count, scissor_px, clear_rect,
-                              clear_z_only);
-        // (developers' KF4_PC_PLAIN_WORLD: the frame buffer cleared, the game's frame begun: the plain images cleared
-        // at their next pass)
-        if (plain_images_ && clear && !clear_z_only && !plain_batch && colour->psm == GSN_PSMCT32 &&
-            colour->width() >= 640) {
-            plain_stale_ = true;
-        }
+        bool clear = as_clear(b, *colour, placed, zte, zwrite, ztst, date, passes[0], pass_count, scissor_px, clear_rect);
         // (developers' knock-outs, KF4_PC_KNOCK: one kind of work left out of the pictures between, to time the rest:
         // the picture is wrong, the GPU time a picture less is what that work costs)
         if (knock_ && between_ && between_->active() &&
             knocked_out(b, clear, bits(s.prim, 4, 1) != 0 && b.texture.ok && b.texture.src == SRC_SURFACE)) {
             return;
         }
+        // (cut-out AA: a cut-out's fragment shader at every sample, pcr_prim_sample.frag)
+        bool per_sample = ms && is_cutout(b);
         int v = !b.native                              ? 0
                 : b.program == NativeProgram::vu1_280 ? 2
                 : b.program == NativeProgram::vu1_700 ? 3
@@ -4259,13 +3917,10 @@ private:
                                                        : 1;
         BlendChoice blend = choose_blend(s.alpha, bits(s.prim, 6, 1) != 0);
         bool blend_supported = blend.supported;
-        if (plain_batch && plain_unblended_) {
-            blend = BlendChoice(); // (developers' KF4_PC_PLAIN_WORLD=unblended)
-        }
         if (blend.enable && unblend_on_ && blend_is_source(b)) {
             // (the blend's result is its source at every pixel, and the alpha written the same: drawn without the
-            // blend, which reads every pixel it writes: at 4x with 16 bits a channel that read is most of what the map
-            // costs)
+            // blend, which reads every pixel it writes: at 4x with two samples and 16 bits a channel that read is most
+            // of what the map costs)
             blend = BlendChoice();
             counts_.blends_left_out++;
         }
@@ -4290,6 +3945,7 @@ private:
         flags |= bits(s.fba, 0, 1) ? F_FBA : 0;
         flags |= blend.flags & ~0x80000000u;
         flags |= date && !date_stencil ? F_DATE | (bits(s.test, 15, 1) ? F_DATM : 0) : 0;
+        flags |= ms ? F_MSAA : 0;
         // (the 2D mode's smooth: only the primitives with texels known read with it, sprites and 2D triangles, and
         // only where magnified: pcr_prim.h's smooth_2d)
         flags |= mode_2d_ == GSN_2D_SMOOTH && (scale_[0] > 1 || scale_[1] > 1) && (flags & F_TME) && !b.native &&
@@ -4298,40 +3954,6 @@ private:
                      : 0;
         flags |= is_decal(b) ? F_DECAL : 0;
         flags |= exact_z_ ? F_EXACT_Z : 0;
-        // (developers' KF4_PC_DEPTH=layers: a layer's corners nearer, layer_bias_, and its slope bias if asked)
-        bool layer = layers_on_ && zte && is_layer(b);
-        bool layer_slope = layer && layer_bias_.slope > 0.0f;
-        if (layer) {
-            flags |= F_LAYER;
-            push.plane_at = layer_bias_.z256;
-            counts_layers_++;
-        }
-        if (pixel_clamp_ || unorm_on_) {
-            flags |= F_PIXEL_CLAMP;
-            vp.maxDepth = unorm_on_ ? 1.0f : float(push.zmax) * push.zscale;
-        }
-        flags |= gs_whole_ ? F_PIXEL_CLAMP : 0; // (with exact Z: the whole Z alone, KF4_PC_DEPTH=gsexact)
-        // (the depth rule: a draw that tests Z GEQUAL or GREATER tests it in its shader against the depth surface's copy,
-        // and one that tests ALWAYS and writes Z writes the copy as the depth; every exact Z draw writes the Z with its
-        // fraction)
-        bool rule = rule_on_ && zte && (ztst == 2 || ztst == 3 || (ztst == 1 && zwrite)) && depth->zcopy;
-        // (ALWAYS without a Z write tests nothing: drawn with the test off, the same pixels, as the driver would)
-        bool ztest = zte && !(ztst == 1 && !zwrite);
-        flags |= rule_on_ ? F_FULL_DEPTH : 0;
-        flags |= rule && ztst == 3 ? F_ZGREATER : 0;
-        flags |= rule && ztst == 1 ? F_ZALWAYS : 0;
-        // (... DATE by the stencil: its set-up marks where it fails in the copy, which the shader reads, so that the
-        // copy is not written where the stencil fails the fragment)
-        bool date_mark = rule && date_stencil;
-        flags |= date_mark ? F_DATE_MARK : 0;
-        // (exact Z: a decal that writes Z keeps its own fine part where it won, settle_decal_depth, by the stencil's
-        // decal_won bit; DATE by the stencil holds the stencil itself, and such a decal keeps the top fine part)
-        VkRect2D settle_rect = {};
-        bool settle = settle_on_ && stencil_on_ && (flags & F_DECAL) && zwrite && !date_stencil;
-        if (settle) {
-            settle_rect = drawn_rect(s.scissor, box, *colour, placed);
-            settle = settle_rect.extent.width != 0 && settle_rect.extent.height != 0;
-        }
         push.flags = flags;
         push.tex_size = (1u << std::min(bits(s.tex0, 26, 4), 10u)) | (1u << std::min(bits(s.tex0, 30, 4), 10u)) << 16;
         push.clamp_lo = uint32_t(s.clamp & 0xFFFFFFu);
@@ -4347,22 +3969,6 @@ private:
         push.levels = b.texture.levels;
         push.src_scale[0] = int32_t(scale_[0]);
         push.src_scale[1] = int32_t(scale_[1]);
-        // (the temporal anti-aliasing's jitter: the 3D of the frame's buffers, begin_drawing. The game's HUD tests Z
-        // too: the 3D is the native draws and the GIF's triangles and lines read with ST and Q, not sprites nor UV)
-        // (a batch of sprites: DrawState's prim has no primitive type, its bits 0-2 always 0, and the jitter moved the
-        // screen's fills and the HUD's untextured sprites with the 3D until 2026-11-18)
-        bool sprite = b.sprites, uv = tme && bits(s.prim, 8, 1) != 0;
-        bool three_d = b.native || (!sprite && !uv);
-        push.jitter = jitter_packed_ != 0 && ztest && three_d && (fbp == shown_pages_[0] || fbp == shown_pages_[1])
-                          ? jitter_packed_
-                          : 0;
-        if (ztest && depth) {
-            colour->zbuf_page = depth->base_page;
-            colour->zbuf_psm = depth->psm;
-            colour->zbuf_xyoffset = s.xyoffset;
-            colour->drawing = drawing_;
-            depth->drawn_for_page = fbp;
-        }
         push.place[0] = int32_t(placed.x);
         push.place[1] = int32_t(placed.y);
         push.dest_offset[0] = dest_offset.x;
@@ -4418,8 +4024,7 @@ private:
                 batch_triangles += r.count;
             }
         }
-        bool in_run = runs_.map && between_ && between_->active() && !traced && !clear && !date && !settle && !b.shader_blend && !texels &&
-                      !counting() && !layer_slope &&
+        bool in_run = runs_.map && between_ && between_->active() && !traced && !clear && !date && !b.shader_blend && !texels &&
                       !sampled && !from_surface && !dest_copy && !(indexed && !walk_clut) &&
                       (merged     ? runs_.merged_used + batch_triangles * uint32_t(pass_count) <= runs_.merged_capacity
                        : b.native ? native_runs_ok_
@@ -4459,9 +4064,10 @@ private:
             // (a pass that discards nothing, no alpha test's pass and no DATE from a copy: tested before its shader)
             // (not where traced, whose fragments that fail the test are recorded too)
             bool early = pass.mode == 0 && !(flags & F_DATE) && !traced;
-            Program *program = rule     ? (in_run ? rule_run_ : rule_).pick(v, early)
-                               : in_run ? (early ? run_early_programs_[v] : run_programs_[v])
-                                        : (early ? early_programs_[v] : programs_[v]);
+            Program *program = in_run ? (early ? (per_sample ? run_early_sample_programs_[v] : run_early_programs_[v])
+                                               : (per_sample ? run_sample_programs_[v] : run_programs_[v]))
+                                      : (early ? (per_sample ? early_sample_programs_[v] : early_programs_[v])
+                                               : (per_sample ? sample_programs_[v] : programs_[v]));
             mask = (pass.rgb && blend.write_rgb ? 0x7u : 0u) | (pass.alpha ? 0x8u : 0u);
             if (in_run) {
                 key.program = program;
@@ -4478,7 +4084,7 @@ private:
         pass_state(0, first_mask);
         // (exact Z: the batch's planes worked out by the plane pass before its draws; a run bound to another chunk of
         // planes ends first)
-        if (b.native && planes_ && room_for_planes(b, placed.x, placed.y)) {
+        if (b.native && planes_ && room_for_planes(b, placed.x, placed.y, ms)) {
             flush_run();
         }
         // (the run open ended here unless this batch's first pass continues it: the state set below is this batch's)
@@ -4495,8 +4101,7 @@ private:
         counts_.walk_texture_draws += walk_texture ? 1 : 0;
         c.set_viewport(vp);
         if (date_stencil) {
-            set_up_date(c, *colour, drawn_rect(s.scissor, box, *colour, placed), bits(s.test, 15, 1) != 0,
-                        date_mark ? depth : nullptr);
+            set_up_date(c, *colour, drawn_rect(s.scissor, box, *colour, placed), bits(s.test, 15, 1) != 0, ms);
         }
         c.set_scissor(scissor_px);
         if (clear) {
@@ -4510,66 +4115,23 @@ private:
             }
             att[0].clearValue.color.float32[3] = float(a) / 255.0f;
             uint32_t count = 1;
-            if (clear_z_only) {
-                count = 0; // (the depth alone, att[0] below)
-            }
             if (zwrite) {
                 // (pcr_prim.vert's depth: Z within the format's, by its scale)
                 uint32_t zp = z_psm(s.zbuf);
                 uint32_t zmax = zp == 0x30 ? 0xFFFFFFFFu : zp == 0x31 ? 0xFFFFFFu : 0xFFFFu;
                 float zscale = zp == 0x30 ? 1.0f / 4294967296.0f : 1.0f / 16777216.0f;
-                // (the stencil with it where there is one: settle_decal_depth's decal_won kept zero)
-                VkClearAttachment &za = att[count];
-                za = {};
-                za.aspectMask = stencil_on_ ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
-                                            : VK_IMAGE_ASPECT_DEPTH_BIT;
-                za.clearValue.depthStencil.depth = depth_of(v0.z, zp);
-                (void)zmax;
-                (void)zscale;
-                count++;
-            }
-            const Image *zcopy = zwrite && rule_on_ && depth->zcopy ? depth->zcopy.get() : nullptr;
-            if (same_as_last_clear(colour->image.get(), zwrite ? depth->image.get() : nullptr, zcopy, clear_rect.rect,
-                                   att, count)) {
-                counts_clears_again_++;
-                drawn_over(b, box, zte && zwrite);
-                return;
+                att[1].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+                att[1].clearValue.depthStencil.depth = float(std::min(v0.z, zmax)) * zscale;
+                count = 2;
             }
             c.clear_quad(clear_rect, att, count);
-            if (zwrite) {
-                clear_depth_copy(c, *depth, clear_rect.rect, att[count - 1].clearValue.depthStencil.depth, vp);
-            }
-            last_clear_ = {colour->image.get(), zwrite ? depth->image.get() : nullptr, zcopy, clear_rect.rect,
-                           {att[0], att[1]}, count, surface_writes_};
             counts_clears_++;
             counts_.clears++;
-            drawn_over(b, box, zte && zwrite);
+            drawn_over(b, *colour, ms, box, zte && zwrite);
             return;
         }
+        counts_msaa_.cutout_batches += per_sample ? 1 : 0;
         counts_.walk_clut_draws += walk_clut ? 1 : 0;
-        if (settle) {
-            counts_.decals_settled++;
-        }
-        // (developers' counters: the batch's slots, a run's each, and its query)
-        run_count_slot_.clear();
-        if (ties_out_ && rule && !trace_.on) {
-            if (b.native) {
-                for (const Batch::Run &r : b.runs) {
-                    run_count_slot_.push_back(count_slot(b, &r, uint32_t(v), layer, pass_count));
-                }
-            } else {
-                push.trace_draw = count_slot(b, nullptr, uint32_t(v), layer, pass_count);
-            }
-        }
-        VkQueryPool count_pool = VK_NULL_HANDLE;
-        uint32_t count_query = 0;
-        if (overdraw_out_ && b.native && count_frames_[count_at_].queries.size() < count_queries) {
-            CountFrame &f = count_frames_[count_at_];
-            count_pool = f.pool;
-            count_query = uint32_t(f.queries.size());
-            f.queries.push_back({uint32_t(v), fbp, colour->image->get_width() * colour->image->get_height(), date,
-                                 from_surface, (flags & F_DECAL) != 0, blend.enable || b.shader_blend});
-        }
         c.set_opaque_state();
         c.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         c.set_cull_mode(VK_CULL_MODE_NONE);
@@ -4577,11 +4139,7 @@ private:
                             : ztst == 1 ? VK_COMPARE_OP_ALWAYS
                             : ztst == 2 ? VK_COMPARE_OP_GREATER_OR_EQUAL
                                         : VK_COMPARE_OP_GREATER);
-        // (pcr_prim.h's u_trace; the developers' tie counter's slots where it counts)
-        c.set_storage_buffer(1, 6, ties_out_ && !trace_.on ? *count_frames_[count_at_].buffer : *trace_buf_);
-        if (rule) {
-            c.set_storage_texture(1, depth_input_binding, depth->zcopy->get_view());
-        }
+        c.set_storage_buffer(1, 6, *trace_buf_); // (pcr_prim.h's u_trace)
         // (set 1, the batch's textures and CLUT: the last set, so Granite pushes it, vkCmdPushDescriptorSet, rather
         // than allocating and writing a set each batch)
         c.set_texture(1, 0, texels ? *bt.view : dummy_uint_->get_view(), StockSampler::NearestClamp);
@@ -4606,25 +4164,9 @@ private:
         } else if (!b.native) {
             bind_vertices(c, b);
         }
-        if (count_pool) {
-            device_.get_device_table().vkCmdBeginQuery(c.get_command_buffer(), count_pool, count_query, 0);
-        }
-        // (developers' KF4_PC_DEPTH=layers: the slope's bias, layer_bias_)
-        if (layer_slope) {
-            c.set_depth_bias(true);
-            c.set_depth_bias(0.0f, layer_bias_.slope * float(std::max(scale_[0], scale_[1])));
-        }
-        // (a decal of a program whose decals are given their depth first, decal_depth_first, rather than settled after)
-        bool depth_first = settle && depth_first_program(v);
-        if (depth_first) {
-            decal_depth_first(c, b, push, flags, passes, pass_count, v);
-            c.set_depth_compare(VK_COMPARE_OP_GREATER_OR_EQUAL); // (is_decal's ZTST)
-        }
         for (int i = 0; i < pass_count; i++) {
             const Pass &pass = passes[i];
-            push.flags = (flags & ~(3u << F_PASS_SHIFT)) | pass.mode << F_PASS_SHIFT | (pass.z && zwrite ? F_ZWRITE : 0u);
-            // (draw_where_date_passes' stencil cleared where the pass draws: marked so in the copy)
-            push.flags |= date_mark && pass.alpha && bits(s.fba, 0, 1) != 0 && bits(s.test, 15, 1) == 0 ? F_DATE_CLEARS : 0u;
+            push.flags = (flags & ~(3u << F_PASS_SHIFT)) | pass.mode << F_PASS_SHIFT;
             uint32_t mask = 0;
             Program *program = pass_state(i, mask);
             // (a later pass: the run ends unless it continues it, before its state is set)
@@ -4632,10 +4174,7 @@ private:
                 flush_run();
             }
             c.set_program(program);
-            c.set_depth_test(ztest, ztest && pass.z && !depth_first);
-            if (settle && !depth_first) {
-                mark_decal_won(c, pass.z);
-            }
+            c.set_depth_test(zte, pass.z);
             if (date_stencil) {
                 draw_where_date_passes(c, pass.alpha, bits(s.fba, 0, 1) != 0, bits(s.test, 15, 1) != 0);
             }
@@ -4670,132 +4209,10 @@ private:
             set_vertex_attribs(c);
             c.draw(uint32_t(b.vertices.size()));
         }
-        if (settle && !depth_first) {
-            c.set_stencil_test(false);
-        }
         if (decal_losses_ && zte && (flags & F_DECAL)) {
-            draw_decal_losses(c, b, push, passes, pass_count, ztst, v);
+            draw_decal_losses(c, b, push, passes, pass_count, ztst, per_sample, v);
         }
-        if (settle && !depth_first) {
-            settle_decal_depth(c, b, push, passes, pass_count, v, vp);
-        }
-        if (layer_slope) {
-            c.set_depth_bias(false);
-        }
-        if (count_pool) {
-            device_.get_device_table().vkCmdEndQuery(c.get_command_buffer(), count_pool, count_query);
-        }
-        drawn_over(b, box, zte && zwrite);
-    }
-
-    // A decal's depth given before its colour instead of settled after: each pass that writes Z drawn with no colour and
-    // the decal's own fine part, GEQUAL, so that each pixel holds the nearer of what was there and the decal's own
-    // depth; then its passes as ever, tested with the top fine part (a tie with the surface under it passes, as on the
-    // GS) and writing no depth. No stencil, no reset: two draws a pass that writes Z, not three. Unlike the GS (and the
-    // settle), where a decal overlaps itself its farther part is not drawn under the nearer, the nearer's depth being
-    // there before either's colour: map 013's blended tree came out thinner, 097's crate washed out. So only for the
-    // programs in depth_first_program.
-    // (2026-11-19, 4x: 009's fire, about 1,900 decals of 280's a picture, 7.06 ms of GPU a picture settled, 5.64 with
-    // 280's given their depth first (the rule 4.65); 063 the same, 4.45-4.50. Pictures: the whole-game tour at 1x and 32
-    // frames of 009's fire at 4x no pixel more than 4 apart from the settle's; every program's decals so, 009 5.56 but
-    // 34 tour views further from paraLLEl-GS, the tree and the crate)
-    static bool depth_first_program(int v) {
-        return v == 2; // (native 280's: draw_batch's v)
-    }
-    template <typename Passes>
-    void decal_depth_first(CommandBuffer &c, const Batch &b, PrimPush push, uint32_t flags, const Passes &passes,
-                           int pass_count, int v) {
-        flags &= ~((3u << F_PASS_SHIFT) | F_DECAL);
-        push.trace_xy = no_trace;
-        c.set_program(programs_[v]);
-        c.set_blend_enable(false);
-        c.set_color_write_mask(0);
-        c.set_stencil_test(false);
-        c.set_depth_test(true, true);
-        c.set_depth_compare(VK_COMPARE_OP_GREATER_OR_EQUAL);
-        for (int i = 0; i < pass_count; i++) {
-            if (!passes[i].z) {
-                continue;
-            }
-            push.flags = flags | passes[i].mode << F_PASS_SHIFT;
-            c.push_constants(&push, 0, sizeof(push));
-            if (b.native) {
-                draw_native_runs(c, b);
-                continue;
-            }
-            set_vertex_attribs(c);
-            c.draw(uint32_t(b.vertices.size()));
-        }
-    }
-
-    // ---- A decal's depth where it won (exact Z) ----
-    // A decal (is_decal) is tested with the top fine part of its whole Z (pcr_prim.h's pcr_exact_depth), so that it wins
-    // against the surface of its whole Z under it as on the GS. Written as its depth, that top part made every later draw
-    // of the same whole Z lose to it, where the GS lets the later draw win: a rock drawn over a see-through mesh on its
-    // own plane (map 063) was not drawn, and the sky showed through. So the decal's passes that write Z also set the
-    // stencil's decal_won bit where they pass (zero before: the reset below clears every bit it set, and the stencil is
-    // cleared with the depth), and after them
-    // settle_decal_depth draws the batch twice more with no colour: where the bit is set, the depth reset to the
-    // farthest and the bit cleared (pcr_depth_reset.frag: the stencil tested before it, so that only those pixels are
-    // shaded, by a shader that does nothing); then each pass that wrote Z again with the decal's own fine part, GEQUAL,
-    // so that each of those pixels ends with the nearest of its fragments' own depth (the fragment that won has the
-    // largest whole Z of those there; and a fragment that lost has its own depth below the Z it lost to, so it changes
-    // nothing). The second draw discards what the first discarded (the same shader and flags, without PCR_F_DECAL), so a
-    // pixel reset is a pixel written again. (Measured at 063 with the owner's settings of 2026-11-15, MSAA 2, RX 9070
-    // XT: 4.28 ms of GPU a picture against 3.99 without; the second draw only where the bit is set, 4.75: the stencil's
-    // test in a draw that writes its own depth costs more there than it saves. 2026-11-19, 4x, no MSAA: the stencil
-    // cleared over each decal's rectangle before its passes cost the most of it, 009 9.72 ms against 6.98 without
-    // (about 1,900 decals settled a picture, the pond's), 063 4.66-4.75 against 4.49-4.51, the pictures the same)
-    static constexpr uint8_t decal_won = 0x2; // (bit 0 is DATE's: set_up_date)
-
-    // A decal's pass: decal_won set where it passes, if it writes Z
-    static void mark_decal_won(CommandBuffer &c, bool writes_z) {
-        c.set_stencil_test(writes_z);
-        c.set_stencil_ops(VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP);
-        c.set_stencil_reference(decal_won, decal_won, decal_won);
-    }
-
-    template <typename Passes>
-    void settle_decal_depth(CommandBuffer &c, const Batch &b, PrimPush push, const Passes &passes, int pass_count,
-                            int v, const VkViewport &vp) {
-        uint32_t flags = push.flags & ~((3u << F_PASS_SHIFT) | F_DECAL);
-        push.trace_xy = no_trace;
-        c.set_blend_enable(false);
-        c.set_color_write_mask(0);
-        auto draw = [&] {
-            c.push_constants(&push, 0, sizeof(push));
-            if (b.native) {
-                draw_native_runs(c, b);
-                return;
-            }
-            set_vertex_attribs(c);
-            c.draw(uint32_t(b.vertices.size()));
-        };
-        // (every fragment, no alpha test and no DATE: each pixel the bit is set at is reached, and its bit cleared, so
-        // that the stencil's decal_won is zero again after (the stencil cleared with the depth, clear_depth_image); the
-        // depth the viewport's. A triangle over the batch's rectangle instead, stencil-tested: 009 16.1 ms of GPU a
-        // picture against 7.0, the rectangles' pixels far more than the batches')
-        c.set_program(depth_reset_programs_[v]);
-        VkViewport farthest = vp;
-        farthest.minDepth = farthest.maxDepth = 0.0f;
-        c.set_viewport(farthest);
-        c.set_depth_test(true, true);
-        c.set_depth_compare(VK_COMPARE_OP_ALWAYS);
-        c.set_stencil_test(true);
-        c.set_stencil_ops(VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_ZERO, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP);
-        c.set_stencil_reference(decal_won, decal_won, decal_won);
-        draw();
-        c.set_stencil_test(false);
-        c.set_viewport(vp);
-        c.set_program(programs_[v]);
-        c.set_depth_compare(VK_COMPARE_OP_GREATER_OR_EQUAL); // (is_decal's ZTST)
-        for (int i = 0; i < pass_count; i++) {
-            if (!passes[i].z) {
-                continue;
-            }
-            push.flags = flags | passes[i].mode << F_PASS_SHIFT;
-            draw();
-        }
+        drawn_over(b, *colour, ms, box, zte && zwrite);
     }
 
     // (developers' decal losses) The decal batch b drawn again where it lost its depth test by less than
@@ -4805,7 +4222,7 @@ private:
     // taking it away again leaves the colour short)
     template <typename Passes>
     void draw_decal_losses(CommandBuffer &c, const Batch &b, PrimPush push, const Passes &passes, int pass_count,
-                           uint32_t ztst, int v) {
+                           uint32_t ztst, bool per_sample, int v) {
         c.set_depth_compare(ztst == 2 ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_LESS_OR_EQUAL);
         c.set_blend_enable(true);
         c.set_blend_factors(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE);
@@ -4816,10 +4233,10 @@ private:
             if (!passes[i].rgb) {
                 continue;
             }
-            for (uint32_t far_side : {0u, uint32_t(F_DECAL_LOSS_FAR)}) {
-                push.flags = flags | passes[i].mode << F_PASS_SHIFT | F_DECAL_LOSS | far_side;
-                c.set_blend_op(far_side ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD, VK_BLEND_OP_ADD);
-                c.set_program(programs_[v]);
+            for (uint32_t far_flag : {0u, uint32_t(F_DECAL_LOSS_FAR)}) {
+                push.flags = flags | passes[i].mode << F_PASS_SHIFT | F_DECAL_LOSS | far_flag;
+                c.set_blend_op(far_flag ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD, VK_BLEND_OP_ADD);
+                c.set_program(per_sample ? sample_programs_[v] : programs_[v]);
                 c.push_constants(&push, 0, sizeof(push));
                 c.set_depth_test(true, false);
                 if (b.native) {
@@ -4841,8 +4258,9 @@ private:
         return false;
     }
 
-    // After a batch: what was drawn over told to the texture store (its pages are a surface's now, not the uploads')
-    void drawn_over(const Batch &b, const PixelBox &touched, bool wrote_z) {
+    // After a batch: its multisampled image ahead of its image, and what was drawn over told to the texture store (its
+    // pages are a surface's now, not the uploads')
+    void drawn_over(const Batch &b, Surface &colour, bool ms, const PixelBox &touched, bool wrote_z) {
         const DrawState &s = b.state;
         // The batch's box is its corners' ceil (touch), one past a right or bottom edge on a whole pixel: the GS covers
         // up to before it. The pages told drawn are the pixels covered, so not that extra column and row: the game's
@@ -4857,6 +4275,7 @@ private:
         uint32_t fbp = bits(s.frame, 0, 9), fbw = bits(s.frame, 16, 6), fpsm = bits(s.frame, 24, 6);
         uint32_t scax0 = bits(s.scissor, 0, 11), scax1 = bits(s.scissor, 16, 11);
         uint32_t scay0 = bits(s.scissor, 32, 11), scay1 = bits(s.scissor, 48, 11);
+        colour.ms_ahead |= ms;
         int32_t x0 = std::max(box.x0, int32_t(scax0)), x1 = std::min(box.x1, int32_t(scax1));
         int32_t y0 = std::max(box.y0, int32_t(scay0)), y1 = std::min(box.y1, int32_t(scay1));
         if (x1 >= x0 && y1 >= y0 && store_follows_draws_) {
@@ -4871,32 +4290,23 @@ private:
     // A batch that is a clear drawn as a rectangle: one sprite of one colour and one Z, untextured, unblended, without
     // fog, every pixel written (no alpha test's pass, no DATE), Z always or no Z test, as the frame has it (not moved
     // in a picture between). Its pixels: the sprite within the scissor, at the canvas's scale (rect), when each edge of
-    // the sprite inside the scissor is on a whole pixel of the target (a sprite covers the target's pixels from its
-    // first edge to before its last, each at the GS's place times the scale: gs_to_clip). Not only whole GS pixels: the
-    // game's own clear of the screen runs from Y -0.5 to 223.5 (its field's half-pixel), at 2x the target's rows 0 to
-    // 446, and was drawn through the shader at every picture until 2026-11-18. (On a Vega 7 at 1080p the clear costs
-    // about what the draw did, 0.9 ms each: the fill's memory, not the shader. PC_OPTIMIZATION.md, "A Vega 7 at
-    // 1080p".) The colour the shader would write (FBA's bit 7 with it), the depth pcr_prim.vert's.
-    // A Z-only write (the alpha test NEVER with FAIL ZB_ONLY, z_only) is the depth cleared alone: the game writes Z 0
-    // over the screen so twice a frame, which through the shader wrote the depth with exact Z (009 on a Vega 7: about
-    // 0.5 ms a picture for the two). KF4_PC_CLEARS=0: drawn (to compare).
+    // the sprite inside the scissor is on a whole GS pixel (a sprite covers the pixels from its first edge to before its
+    // last at any scale and with MSAA: gs_to_clip). The colour the shader would write (FBA's bit 7 with it), the depth
+    // pcr_prim.vert's. KF4_PC_CLEARS=0: drawn (to compare).
     bool as_clear(const Batch &b, const Surface &colour, const Placed &placed, bool zte, bool zwrite, uint32_t ztst,
-                  bool date, const auto &pass, int pass_count, const VkRect2D &scissor_px, VkClearRect &rect,
-                  bool &z_only) const {
+                  bool date, const auto &pass, int pass_count, const VkRect2D &scissor_px, VkClearRect &rect) const {
         const DrawState &s = b.state;
-        // (a Z-only write, the alpha test NEVER with FAIL ZB_ONLY: the depth cleared, the colour untouched)
-        z_only = zwrite && !pass.rgb && !pass.alpha && pass.z;
         // (a picture between's: only a batch whose kicks all stay, Batch::still: the shader gives the vertices' own)
         bool as_the_frame = b.still || (!b.moved && !(between_ && between_->active()));
         if (!clears_on_ || b.native || b.shader_blend || !as_the_frame || !b.sprites ||
             b.vertices.size() != 6 || bits(s.prim, 4, 3) != 0 || date || pass_count != 1 || pass.mode != 0 ||
-            (!z_only && (!pass.rgb || !pass.alpha)) || (zte && ztst != 1) || (zwrite && !zte)) {
+            !pass.rgb || !pass.alpha || (zte && ztst != 1) || (zwrite && !zte)) {
             return false;
         }
         const Vertex &v0 = b.vertices[0];
         float x0 = v0.x, y0 = v0.y, x1 = v0.x, y1 = v0.y;
         for (const Vertex &v : b.vertices) {
-            if ((!z_only && memcmp(v.rgba, v0.rgba, 4) != 0) || v.z != v0.z) {
+            if (memcmp(v.rgba, v0.rgba, 4) != 0 || v.z != v0.z) {
                 return false;
             }
             x0 = std::min(x0, v.x);
@@ -4912,48 +4322,23 @@ private:
         x1 += float(placed.x);
         y0 += float(placed.y);
         y1 += float(placed.y);
-        // (an edge times the scale: the target's pixels the draw's edge is at, exact for a GS place in 16ths at a scale
-        // of 1 to 4)
-        auto whole_or_out = [](float e, float lo, float hi, uint32_t scale) {
-            float t = e * float(scale);
-            return e <= lo || e >= hi || t == std::floor(t);
-        };
-        if (!whole_or_out(x0, sx0, sx1, scale_[0]) || !whole_or_out(x1, sx0, sx1, scale_[0]) ||
-            !whole_or_out(y0, sy0, sy1, scale_[1]) || !whole_or_out(y1, sy0, sy1, scale_[1])) {
+        auto whole_or_out = [](float e, float lo, float hi) { return e <= lo || e >= hi || e == std::floor(e); };
+        if (!whole_or_out(x0, sx0, sx1) || !whole_or_out(x1, sx0, sx1) || !whole_or_out(y0, sy0, sy1) ||
+            !whole_or_out(y1, sy0, sy1)) {
             return false;
         }
-        int32_t px0 = std::max(scissor_px.offset.x, int32_t(std::max(x0, 0.0f) * float(scale_[0])));
-        int32_t py0 = std::max(scissor_px.offset.y, int32_t(std::max(y0, 0.0f) * float(scale_[1])));
+        int32_t px0 = std::max(scissor_px.offset.x, int32_t(std::max(x0, 0.0f)) * int32_t(scale_[0]));
+        int32_t py0 = std::max(scissor_px.offset.y, int32_t(std::max(y0, 0.0f)) * int32_t(scale_[1]));
         int32_t px1 = std::min<int64_t>(scissor_px.offset.x + int32_t(scissor_px.extent.width),
-                                        int64_t(std::max(x1, 0.0f) * float(scale_[0])));
+                                        int64_t(std::max(x1, 0.0f)) * scale_[0]);
         int32_t py1 = std::min<int64_t>(scissor_px.offset.y + int32_t(scissor_px.extent.height),
-                                        int64_t(std::max(y1, 0.0f) * float(scale_[1])));
+                                        int64_t(std::max(y1, 0.0f)) * scale_[1]);
         px1 = std::min(px1, int32_t(colour.image->get_width()));
         py1 = std::min(py1, int32_t(colour.image->get_height()));
         if (px1 <= px0 || py1 <= py0) {
             return false; // (draws nothing: left to the draw, which draws nothing either)
         }
         rect = {{{px0, py0}, {uint32_t(px1 - px0), uint32_t(py1 - py0)}}, 0, 1};
-        return true;
-    }
-
-    // A clear that writes what the last clear wrote, over the same images and rectangle, with nothing that could
-    // have written a surface since (surface_writes_: only this batch begun): it writes nothing new and is left out.
-    // The game clears the frame twice at every frame, the second time with its other context's registers (009 at 2x
-    // on a Vega 7: a colour, depth and depth copy written over 1920x896 for nothing; about 0.1 ms a picture).
-    bool same_as_last_clear(const Image *colour, const Image *depth, const Image *zcopy, const VkRect2D &rect,
-                            const VkClearAttachment *att, uint32_t count) const {
-        const LastClear &l = last_clear_;
-        if (clear_again_ || l.writes + 1 != surface_writes_ || l.colour != colour || l.depth != depth ||
-            l.zcopy != zcopy || l.count != count || memcmp(&l.rect, &rect, sizeof(rect)) != 0) {
-            return false;
-        }
-        for (uint32_t i = 0; i < count; i++) {
-            if (l.att[i].aspectMask != att[i].aspectMask || l.att[i].colorAttachment != att[i].colorAttachment ||
-                memcmp(&l.att[i].clearValue, &att[i].clearValue, sizeof(VkClearValue)) != 0) {
-                return false;
-            }
-        }
         return true;
     }
 
@@ -4991,8 +4376,7 @@ private:
     // draws in (its primitives' box within its scissor; a native batch's scissor), the stencil is cleared and set
     // where the target's bit is DATM, read in the pass (pcr_date.frag); the batch then draws where it is set. The
     // scissor is the rectangle's after (the caller sets the batch's again). rect: drawn_rect's.
-    // marked: the depth surface whose copy (the depth rule's, rule_on_) is marked where DATE fails, or nullptr
-    void set_up_date(CommandBuffer &c, const Surface &colour, const VkRect2D &rect, bool datm, const Surface *marked) {
+    void set_up_date(CommandBuffer &c, const Surface &colour, const VkRect2D &rect, bool datm, bool ms) {
         counts_date_by_stencil_++;
         if (rect.extent.width == 0 || rect.extent.height == 0) {
             return; // (the batch draws nothing within its scissor)
@@ -5000,12 +4384,7 @@ private:
         VkClearValue zero = {};
         c.clear_quad(0, {rect, 0, 1}, zero, VK_IMAGE_ASPECT_STENCIL_BIT);
         in_pass_barrier(c);
-        if (marked) {
-            c.set_program(date_mark_program_);
-            c.set_storage_texture(1, depth_input_binding, marked->zcopy->get_view());
-        } else {
-            c.set_program(date_program_);
-        }
+        c.set_program(ms ? date_ms_program_ : date_program_); // (MSAA: each sample's stencil from its own alpha)
         c.set_opaque_state();
         c.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         c.set_cull_mode(VK_CULL_MODE_NONE);
@@ -5018,7 +4397,7 @@ private:
         PrimPush push = {};
         push.inv_size[0] = 1.0f / float(colour.width());
         push.inv_size[1] = 1.0f / float(colour.height);
-        push.flags = datm ? F_DATM : 0;
+        push.flags = (datm ? F_DATM : 0) | (ms ? F_MSAA : 0);
         push.src_scale[0] = int32_t(scale_[0]); // (gs_to_clip's)
         push.src_scale[1] = int32_t(scale_[1]);
         c.push_constants(&push, 0, sizeof(push));
@@ -5043,7 +4422,6 @@ private:
     // DATM 0 the primitives after it in the batch may no longer draw there: its stencil is cleared. A pixel whose
     // alpha it writes without FBA has the bit the fragment's (not known to the stencil): kept, and counted.
     void draw_where_date_passes(CommandBuffer &c, bool writes_alpha, bool fba, bool datm) {
-        ZoneScope zone(canvas_draw_where_date_passes_zone);
         c.set_stencil_test(true);
         VkStencilOp written = writes_alpha && fba && !datm ? VK_STENCIL_OP_ZERO : VK_STENCIL_OP_KEEP;
         c.set_stencil_ops(VK_COMPARE_OP_EQUAL, written, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP);
@@ -5065,7 +4443,6 @@ private:
     static constexpr uint32_t records_binding = 7; // (set 1's: the picture's records, Runs)
     static constexpr uint32_t merged_binding = 8;  // (set 1's: the picture's merged runs' triangles, Runs)
     static constexpr uint32_t planes_binding = 9;  // (set 1's: the native draws' planes, exact Z: PlanePass)
-    static constexpr uint32_t depth_input_binding = 11; // (set 1's: the depth rule's depth, pcr_prim.h's u_depth)
     static uint32_t native_slot(NativeProgram program) {
         return program == NativeProgram::vu1_000   ? 0
                : program == NativeProgram::vu1_280 ? 1
@@ -5136,14 +4513,6 @@ private:
         const VkFormatFeatureFlags2 need = VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
                                            VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
         bool asked = !getenv("KF4_PC_STENCIL") || strcmp(getenv("KF4_PC_STENCIL"), "0") != 0;
-        if (unorm_on_) {
-            // (developers' KF4_PC_DEPTH=unorm: the GS's 16-bit whole Z, no stencil)
-            unorm_16_ = device_.image_format_is_supported(VK_FORMAT_D16_UNORM, need);
-            if (!unorm_16_) {
-                fprintf(stderr, "[pcr] KF4_PC_DEPTH=unorm: no D16_UNORM depth here; D32F\n");
-            }
-            return;
-        }
         for (VkFormat f : {VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT}) {
             if (asked && device_.image_format_is_supported(f, need)) {
                 depth_format_ = f;
@@ -5157,28 +4526,34 @@ private:
     }
 
     // The colour surfaces' format: the GS's 8 bits a channel. (A 16-bit "colour high" was removed 2026-11-14: no
-    // difference to see, and with the MSAA the port had then it cost three times as much a layer on RDNA 4:
-    // docs/port/PC_OPTIMIZATION.md.)
+    // difference to see, and with MSAA it cost three times as much a layer on RDNA 4: docs/port/PC_OPTIMIZATION.md.)
     static constexpr VkFormat colour_format = VK_FORMAT_R8G8B8A8_UNORM;
 
     // ---- Scale ----
     void apply_scale() {
+        apply_samples();
         if (pending_scale_ == scale_) {
             return;
         }
         end_pass();
+        for (auto &s : colour_) {
+            resolve(*s); // (the new images made from the old ones' pixels; their samples made again: ensure_ms)
+            s->ms.reset();
+            s->ms_ahead = s->ms_behind = false;
+        }
         std::array<uint32_t, 2> old = scale_;
         scale_ = pending_scale_;
         for (auto *list : {&colour_, &depth_}) {
             for (auto &s : *list) {
-                ImageHandle image = make_surface_image(s->width(), s->height, s->depth, s->psm);
+                ImageHandle image = make_surface_image(s->width(), s->height, s->depth);
                 if (!image) {
                     continue;
                 }
                 CommandBuffer &c = cmd(GpuWork::surface);
                 full_barrier(c);
                 if (s->depth) {
-                    clear_depth_image(c, *image, s->zcopy, 0.0f);
+                    VkClearValue zero = {};
+                    c.clear_image(*image, zero, VK_IMAGE_ASPECT_DEPTH_BIT);
                 } else {
                     c.blit_image(*image, *s->image, {0, 0, 0},
                                  {int32_t(image->get_width()), int32_t(image->get_height()), 1}, {0, 0, 0},
@@ -5190,6 +4565,67 @@ private:
             }
         }
         (void)old;
+    }
+
+    // Small images of the surfaces' colour and depth formats at samples: the attachments the pipelines made ahead are
+    // made against (pcr_pipelines.h)
+    struct WarmImages {
+        ImageHandle colour, depth;
+    };
+    WarmImages make_warm_images(uint32_t samples) {
+        WarmImages w;
+        ImageCreateInfo info = ImageCreateInfo::render_target(16, 16, colour_format);
+        info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        info.layout = ImageLayout::General;
+        info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+        info.samples = VkSampleCountFlagBits(samples);
+        w.colour = device_.create_image(info, nullptr);
+        info = ImageCreateInfo::render_target(16, 16, depth_format_);
+        info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        info.layout = ImageLayout::General;
+        info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+        info.samples = VkSampleCountFlagBits(samples);
+        w.depth = device_.create_image(info, nullptr);
+        return w;
+    }
+
+    // MSAA's samples changed (from a vblank, as the scale): the colour surfaces' multisampled images resolved and let go
+    // (made again at the new count as each is drawn into: ensure_ms), the depth surfaces made again at it, cleared (the
+    // game draws its Z anew each frame, as apply_scale has it)
+    void apply_samples() {
+        if (pending_samples_ == samples_) {
+            return;
+        }
+        // (drawn at the old count until the pipelines are made at the new one: pcr_pipelines.h)
+        WarmImages &w = warm_images_[pending_samples_];
+        if (!w.colour) {
+            w = make_warm_images(pending_samples_);
+        }
+        if (w.colour && !warm_ready(pending_samples_, w.colour->get_view(), w.depth ? &w.depth->get_view() : nullptr)) {
+            counts_msaa_.vblanks_waited++;
+            return;
+        }
+        end_pass();
+        for (auto &s : colour_) {
+            resolve(*s);
+            s->ms.reset();
+            s->ms_ahead = s->ms_behind = false;
+        }
+        samples_ = pending_samples_;
+        spare_surfaces_.clear(); // (their multisampled images at the old count)
+        for (auto &s : depth_) {
+            ImageHandle image = make_surface_image(s->width(), s->height, true);
+            if (!image) {
+                continue;
+            }
+            CommandBuffer &c = cmd(GpuWork::surface);
+            full_barrier(c);
+            VkClearValue zero = {};
+            c.clear_image(*image, zero, VK_IMAGE_ASPECT_DEPTH_BIT);
+            full_barrier(c);
+            s->image = image;
+            s->cleared = false;
+        }
     }
 
     void make_programs() {
@@ -5245,46 +4681,27 @@ private:
 #define PCR_SHADER(name, layout) \
     shader(pcr_spv_##name, sizeof(pcr_spv_##name), pcr_spv_##name##_xz, sizeof(pcr_spv_##name##_xz), layout)
         Shader *vs = PCR_SHADER(pcr_prim_vert, &vert);
-        Shader *fs = PCR_SHADER(pcr_prim_frag, &frag), *efs = PCR_SHADER(pcr_prim_early_frag, &frag);
-        // (each vertex shader with the fragment shaders: draw_batch's choice)
-        Shader *resetfs = device_.request_shader(pcr_spv_pcr_depth_reset_frag, sizeof(pcr_spv_pcr_depth_reset_frag), &frag);
+        Shader *fs = PCR_SHADER(pcr_prim_frag, &frag), *sfs = PCR_SHADER(pcr_prim_sample_frag, &frag);
+        Shader *efs = PCR_SHADER(pcr_prim_early_frag, &frag), *esfs = PCR_SHADER(pcr_prim_sample_early_frag, &frag);
+        // (each vertex shader with the four fragment shaders: draw_batch's choice)
         auto programs_for = [&](int v, Shader *vertex) {
-            depth_reset_programs_[v] = device_.request_program(vertex, resetfs);
             programs_[v] = device_.request_program(vertex, fs);
+            sample_programs_[v] = device_.request_program(vertex, sfs);
             early_programs_[v] = device_.request_program(vertex, efs);
+            early_sample_programs_[v] = device_.request_program(vertex, esfs);
         };
         programs_for(0, vs);
-        // (the depth rule's: the exact Z fragment shaders that test the depth themselves, reading it as the pass's
-        // input attachment: their layout has it besides, set 1's depth_input_binding)
-        ResourceLayout rule_frag = frag;
-        rule_frag.sets[1].storage_image_mask = 1u << depth_input_binding;
-        rule_frag.sets[1].fp_mask |= 1u << depth_input_binding;
-        rule_frag.sets[1].meta[depth_input_binding].array_size = 1;
-#define PCR_RULE_SHADER_(name) device_.request_shader(pcr_spv_##name##_dr, sizeof(pcr_spv_##name##_dr), &rule_frag)
-        auto rule_programs_for = [&](int v, Shader *vertex, Shader *const (&shaders)[2], RulePrograms &set) {
-            set.plain[v] = device_.request_program(vertex, shaders[0]);
-            set.early[v] = device_.request_program(vertex, shaders[1]);
-        };
-        Shader *rule_shaders[2] = {}, *rule_run_shaders[2] = {};
-        if (rule_on_) {
-            rule_shaders[0] = PCR_RULE_SHADER_(pcr_prim_frag_xz);
-            rule_shaders[1] = PCR_RULE_SHADER_(pcr_prim_early_frag_xz);
-            rule_run_shaders[0] = PCR_RULE_SHADER_(pcr_prim_frag_rec_xz);
-            rule_run_shaders[1] = PCR_RULE_SHADER_(pcr_prim_early_frag_rec_xz);
-            rule_programs_for(0, vs, rule_shaders, rule_);
-        }
-#undef PCR_RULE_SHADER_
         // (the same programs reading their fields from the picture's records: a kept walk's runs, draw_batch)
-        Shader *rfs = PCR_SHADER(pcr_prim_frag_rec, &frag), *refs = PCR_SHADER(pcr_prim_early_frag_rec, &frag);
+        Shader *rfs = PCR_SHADER(pcr_prim_frag_rec, &frag), *rsfs = PCR_SHADER(pcr_prim_sample_frag_rec, &frag);
+        Shader *refs = PCR_SHADER(pcr_prim_early_frag_rec, &frag);
+        Shader *resfs = PCR_SHADER(pcr_prim_sample_early_frag_rec, &frag);
         auto run_programs_for = [&](int v, Shader *vertex) {
             run_programs_[v] = device_.request_program(vertex, rfs);
+            run_sample_programs_[v] = device_.request_program(vertex, rsfs);
             run_early_programs_[v] = device_.request_program(vertex, refs);
+            run_early_sample_programs_[v] = device_.request_program(vertex, resfs);
         };
-        Shader *run_vs = PCR_SHADER(pcr_prim_vert_rec, &vert);
-        run_programs_for(0, run_vs);
-        if (rule_on_) {
-            rule_programs_for(0, run_vs, rule_run_shaders, rule_run_);
-        }
+        run_programs_for(0, PCR_SHADER(pcr_prim_vert_rec, &vert));
         ResourceLayout date = {};
         date.push_constant_size = sizeof(PrimPush);
         date.sets[0] = frag.sets[0];
@@ -5295,41 +4712,28 @@ private:
         date.sets[1].meta[5].array_size = 1;
         Shader *dfs = device_.request_shader(pcr_spv_pcr_date_frag, sizeof(pcr_spv_pcr_date_frag), &date);
         date_program_ = device_.request_program(vs, dfs);
-        if (rule_on_) {
-            // (DATE's set-up marking the depth rule's copy: pcr_date.frag's PCR_DATE_MARK)
-            ResourceLayout date_mark = date;
-            date_mark.sets[1].storage_image_mask = 1u << depth_input_binding;
-            date_mark.sets[1].fp_mask |= 1u << depth_input_binding;
-            date_mark.sets[1].meta[depth_input_binding].array_size = 1;
-            date_mark_program_ = device_.request_program(
-                vs, device_.request_shader(pcr_spv_pcr_date_frag_mark, sizeof(pcr_spv_pcr_date_frag_mark), &date_mark));
-        }
+        Shader *dmfs = device_.request_shader(pcr_spv_pcr_date_ms_frag, sizeof(pcr_spv_pcr_date_ms_frag), &date);
+        date_ms_program_ = device_.request_program(vs, dmfs);
         ResourceLayout cover = {};
+        ResourceLayout expand = {};
+        expand.output_mask = 1;
+        expand.sets[0].sampled_image_mask = 1u;
+        expand.sets[0].fp_mask = 1u;
+        expand.sets[0].meta[0].array_size = 1;
         Shader *cvs = device_.request_shader(pcr_spv_pcr_cover_vert, sizeof(pcr_spv_pcr_cover_vert), &cover);
-        if (rule_on_) {
-            ResourceLayout zclear = {};
-            zclear.push_constant_size = 8;
-            zclear.sets[0].storage_image_mask = 1u;
-            zclear.sets[0].fp_mask = 1u;
-            zclear.sets[0].meta[0].array_size = 1;
-            Shader *zfs = device_.request_shader(pcr_spv_pcr_zclear_frag, sizeof(pcr_spv_pcr_zclear_frag), &zclear);
-            zclear_program_ = device_.request_program(cvs, zfs);
-        }
+        Shader *xfs = device_.request_shader(pcr_spv_pcr_expand_frag, sizeof(pcr_spv_pcr_expand_frag), &expand);
+        expand_program_ = device_.request_program(cvs, xfs);
         // (the native programs' vertex shaders one variant with exact Z or without: their planes are the plane pass's)
         ResourceLayout nd = batch_vert;
 #define PCR_ND_SHADER(name) device_.request_shader(pcr_spv_##name, sizeof(pcr_spv_##name), &nd)
-        Shader *native_vs[4] = {PCR_ND_SHADER(pcr_nd000_vert), PCR_ND_SHADER(pcr_nd280_vert),
-                                PCR_ND_SHADER(pcr_nd700_vert), PCR_ND_SHADER(pcr_ndripple_vert)};
-        Shader *native_run_vs[4] = {PCR_ND_SHADER(pcr_nd000_vert_rec), PCR_ND_SHADER(pcr_nd280_vert_rec),
-                                    PCR_ND_SHADER(pcr_nd700_vert_rec), PCR_ND_SHADER(pcr_ndripple_vert_rec)};
-        for (int v = 1; v < 5; v++) {
-            programs_for(v, native_vs[v - 1]);
-            run_programs_for(v, native_run_vs[v - 1]);
-            if (rule_on_) {
-                rule_programs_for(v, native_vs[v - 1], rule_shaders, rule_);
-                rule_programs_for(v, native_run_vs[v - 1], rule_run_shaders, rule_run_);
-            }
-        }
+        programs_for(1, PCR_ND_SHADER(pcr_nd000_vert));
+        programs_for(2, PCR_ND_SHADER(pcr_nd280_vert));
+        programs_for(3, PCR_ND_SHADER(pcr_nd700_vert));
+        programs_for(4, PCR_ND_SHADER(pcr_ndripple_vert));
+        run_programs_for(1, PCR_ND_SHADER(pcr_nd000_vert_rec));
+        run_programs_for(2, PCR_ND_SHADER(pcr_nd280_vert_rec));
+        run_programs_for(3, PCR_ND_SHADER(pcr_nd700_vert_rec));
+        run_programs_for(4, PCR_ND_SHADER(pcr_ndripple_vert_rec));
 #undef PCR_ND_SHADER
 #undef PCR_SHADER
         // (outside a picture between: its picture zeros, and no kicks or moves, read by nothing)
@@ -5362,33 +4766,18 @@ private:
         }
         Shader *pcs = device_.request_shader(pcr_spv_pcr_probe_comp, sizeof(pcr_spv_pcr_probe_comp), &probe);
         probe_program_ = device_.request_program(pcs);
-        // (the programs by role, as the pipeline list and seed name them: pcr_pipelines.h. Roles 0-25 as below; with
-        // the depth rule 26-45 its programs, rule_ and rule_run_'s plain and early; 46-65 were their multisampled
-        // variants (the MSAA the port had until 2026-11-16), left empty so that the roles after keep their numbers)
-        Program *warmed[68] = {};
+        Shader *pmcs = device_.request_shader(pcr_spv_pcr_probe_ms_comp, sizeof(pcr_spv_pcr_probe_ms_comp), &probe);
+        probe_ms_program_ = device_.request_program(pmcs);
+        // (their pipelines made again ahead of a change of MSAA's samples: pcr_pipelines.h)
+        WarmProgram warmed[21];
         for (int v = 0; v < 5; v++) {
-            warmed[v] = programs_[v];
-            warmed[5 + v] = early_programs_[v];
+            warmed[v] = {programs_[v], sample_programs_[v]};
+            warmed[5 + v] = {early_programs_[v], early_sample_programs_[v]};
         }
-        warmed[10] = date_program_;
+        warmed[10] = {date_program_, date_ms_program_};
         for (int v = 0; v < 5; v++) {
-            warmed[11 + v] = run_programs_[v];
-            warmed[16 + v] = run_early_programs_[v];
-            warmed[21 + v] = depth_reset_programs_[v];
-        }
-        uint32_t roles = 26;
-        if (rule_on_) {
-            const RulePrograms *sets[2] = {&rule_, &rule_run_};
-            for (int k = 0; k < 4; k++) {
-                const RulePrograms &set = *sets[k / 2];
-                bool early = k % 2 != 0;
-                for (int v = 0; v < 5; v++) {
-                    warmed[26 + 5 * k + v] = early ? set.early[v] : set.plain[v];
-                }
-            }
-            warmed[66] = zclear_program_;
-            warmed[67] = date_mark_program_;
-            roles = 68;
+            warmed[11 + v] = {run_programs_[v], run_sample_programs_[v]};
+            warmed[16 + v] = {run_early_programs_[v], run_early_sample_programs_[v]};
         }
         WarmDevice traits;
         traits.depth_format = depth_format_;
@@ -5398,120 +4787,48 @@ private:
             traits.attribs[i] = {0, vertex_inputs[i].format, vertex_inputs[i].offset};
         }
         traits.vertex_stride = sizeof(Vertex);
-        if (settle_on_ && stencil_on_) {
-            traits.decal_roles = 10; // (programs_ and early_programs_: a decal's passes, draw_batch)
-            traits.decal_programs = 5;
-            traits.depth_reset_first = 21;
-        }
-        if (rule_on_) {
-            traits.rule_first = 26;
-            traits.rule_always = true;
-            traits.zclear_role = 66;
-            traits.date_mark_role = 67;
-        }
-        warm_watch(device_, warmed, roles, traits, planes_ ? planes_->compute_programs() : std::span<Program *const>{});
+        warm_watch(device_, warmed, 21, expand_program_, traits);
     }
 
     Device &device_;
     const DynamicChoice dynamic_ = choose_dynamic(device_);
     GpuTimes &times_;
-    // the batches' programs: the GIF's (pcr_prim.vert), native 000, 280, 700, the ripple's
-    std::array<Program *, 5> programs_{};
+    // the batches' programs: the GIF's (pcr_prim.vert), native 000, 280, 700, the ripple's; each shaded once a pixel,
+    // and once a sample (cut-out AA: pcr_prim_sample.frag)
+    std::array<Program *, 5> programs_{}, sample_programs_{};
     // ... and the same for the draws that discard nothing, the depth test before the shader (pcr_prim_early.frag)
-    std::array<Program *, 5> early_programs_{};
-    // ... and the one that resets a decal's pixels to the farthest depth (settle_decal_depth)
-    std::array<Program *, 5> depth_reset_programs_{};
+    std::array<Program *, 5> early_programs_{}, early_sample_programs_{};
     // ... and each of them reading a draw's fields from the picture's records (PCR_RECORDS): a kept walk's runs
-    std::array<Program *, 5> run_programs_{}, run_early_programs_{};
-    // ... and the depth rule's (rule_on_): each program's fragment shader testing the depth itself; and reading a
-    // draw's fields from the records
-    struct RulePrograms {
-        std::array<Program *, 5> plain{}, early{};
-        Program *pick(int v, bool early_tested) const {
-            return early_tested ? early[v] : plain[v];
-        }
-    };
-    RulePrograms rule_, rule_run_;
+    std::array<Program *, 5> run_programs_{}, run_sample_programs_{}, run_early_programs_{}, run_early_sample_programs_{};
     // (end_pass) a pass ended with nothing recorded since; KF4_PC_PASS_BARRIER=full: full barriers around every pass
     bool pass_ended_ = false;
     const bool full_pass_barriers_ = getenv("KF4_PC_PASS_BARRIER") && strcmp(getenv("KF4_PC_PASS_BARRIER"), "full") == 0;
     // (as_clear) KF4_PC_CLEARS=0: clears drawn as the rectangles they are; and the batches cleared
     const bool clears_on_ = !getenv("KF4_PC_CLEARS") || strcmp(getenv("KF4_PC_CLEARS"), "0") != 0;
-    // (same_as_last_clear) the last clear, and a count of everything that may have written a surface since: each
-    // batch begun, each upload, copy and walk drawn again. KF4_PC_CLEAR_AGAIN=1: a clear the same as the last drawn
-    // all the same (to compare)
-    struct LastClear {
-        const Image *colour = nullptr, *depth = nullptr, *zcopy = nullptr;
-        VkRect2D rect = {};
-        VkClearAttachment att[2] = {};
-        uint32_t count = 0;
-        uint64_t writes = UINT64_MAX;
-    } last_clear_;
-    uint64_t surface_writes_ = 0;
-    const bool clear_again_ = getenv("KF4_PC_CLEAR_AGAIN") && strcmp(getenv("KF4_PC_CLEAR_AGAIN"), "0") != 0;
     // KF4_PC_SURFACE_REUSE=0: a colour surface's images made new each time (as before); else kept to be used again
     // (reuse_image; a texture's copy of a surface is used again by surface_copies_, KF4_PC_COPY_POOL). Under water the copy of the frame and the water's targets
     // let each other go every picture, and the tint and the wobble read the frame through a copy of 1024 x 512 texels.
     const bool reuse_on_ = !getenv("KF4_PC_SURFACE_REUSE") || strcmp(getenv("KF4_PC_SURFACE_REUSE"), "0") != 0;
-    // (colour surfaces let go: their images, for one of the same size made again)
-    std::vector<ImageHandle> spare_surfaces_;
-    // (the temporal anti-aliasing) the jitter of what is drawn now, packed (set_jitter); the frame's buffers, the pages
-    // the last two pictures showed (scanout); the buffer scanout_depth copies through
-    uint32_t jitter_packed_ = 0;
-    uint32_t gpu_draw_ = 0; // (gpu_draw's)
-    uint64_t drawing_ = 0; // (begin_drawing's: stamped on the colour surfaces its 3D draws into, Surface::drawing)
-    std::array<uint32_t, 2> shown_pages_ = {no_zbuf, no_zbuf};
-    BufferHandle depth_staging_;
+    // (colour surfaces let go: their images, and their multisampled images, for one of the same size made again)
+    struct SpareSurface {
+        ImageHandle image, ms;
+    };
+    std::vector<SpareSurface> spare_surfaces_;
     uint64_t counts_clears_ = 0;
-    uint64_t counts_clears_again_ = 0; // (same_as_last_clear: left out)
-    Program *date_program_ = nullptr;
-    Program *zclear_program_ = nullptr; // (the depth rule's own copy cleared in a pass: clear_depth_copy)
-    Program *date_mark_program_ = nullptr; // (... marked by DATE's set-up)
+    Program *date_program_ = nullptr, *date_ms_program_ = nullptr, *expand_program_ = nullptr;
+    // MSAA: the samples a colour surface's pixel has when drawn into (1: none) and from the next vblank (set_msaa), and
+    // whether cut-outs are shaded at every sample (only where the device shades a sample at a time: sampleRateShading)
+    uint32_t samples_ = 1, pending_samples_ = 1;
+    bool cutout_aa_ = false;
+    const bool sample_shading_ = device_.get_device_features().enabled_features.sampleRateShading != VK_FALSE;
     // Exact Z (pcr_common.h): the GS's whole Z at each pixel, so that a decal ties with the surface under it as on the GS
     // and the later draw wins. Needs depth clamp (the corners' bound past 1), which every desktop GPU has. Without it, or
     // with KF4_PC_EXACT_Z=0, the GPU's interpolated depth: decals drawn over a surface cut into other triangles lose to
     // it here and there.
     // (and 64-bit integers: the plane's exact arithmetic, pcr_exact_z.h)
-    // (developers' KF4_PC_DEPTH=rule|exact|gpu|layers: the depth rule where the GPU has it, exact Z with decals settled,
-    // the GPU's interpolated depth, or that with the layers drawn nearer (layers_on_); to compare in one build. Unset:
-    // the depth rule where the GPU has it, else exact Z)
-    // gsexact: exact Z's whole Z alone at each pixel (no fine part, no decal settled, no rule): the GS's arithmetic in the
-    // shader, every tie a tie in the GPU's own GEQUAL; the ceiling docs/plans/scene-renderer-design.md measures)
-    enum class DepthAsked { rule, exact, gpu, layers, unorm, gsexact };
-    static DepthAsked depth_asked() {
-        const char *v = getenv("KF4_PC_DEPTH");
-        return !v                         ? DepthAsked::rule
-               : strcmp(v, "exact") == 0  ? DepthAsked::exact
-               : strcmp(v, "gsexact") == 0 ? DepthAsked::gsexact
-               : strcmp(v, "gpu") == 0    ? DepthAsked::gpu
-               : strcmp(v, "layers") == 0 ? DepthAsked::layers
-               : strcmp(v, "unorm") == 0  ? DepthAsked::unorm
-                                          : DepthAsked::rule;
-    }
-    static bool interlock(const Device &device) {
-        const auto &f = device.get_device_features();
-        return f.interlock_features.fragmentShaderPixelInterlock != VK_FALSE &&
-               f.enabled_features.fragmentStoresAndAtomics != VK_FALSE &&
-               f.enabled_features.shaderStorageImageWriteWithoutFormat != VK_FALSE;
-    }
     const bool exact_z_ = device_.get_device_features().enabled_features.depthClamp &&
-                          !(getenv("KF4_PC_EXACT_Z") && strcmp(getenv("KF4_PC_EXACT_Z"), "0") == 0) &&
-                          depth_asked() != DepthAsked::gpu && depth_asked() != DepthAsked::layers &&
-                          depth_asked() != DepthAsked::unorm;
-    // The depth rule (pcr_prim.h's pcr_depth_rule): exact Z's draws that test Z GEQUAL or GREATER (and ALWAYS writing
-    // it) test it in the fragment shader, with a tolerance: one test for every draw, no decals singled out, nothing
-    // settled. The shader reads and writes each depth surface's own copy of its depth (Surface::zcopy) in its critical
-    // section (VK_EXT_fragment_shader_interlock: cmake/granite_interlock.cmake), in the order the triangles are drawn.
-    // Every exact Z draw then writes its Z with its fraction (F_FULL_DEPTH). Where the GPU has no interlock, exact Z
-    // with decals settled (settle_on_) stands in.
-    const bool rule_on_ = exact_z_ && interlock(device_) && depth_asked() == DepthAsked::rule;
-    // (exact Z: decals given back their own depth where they won, settle_decal_depth. Developers' KF4_PC_DECAL_SETTLE=0:
-    // not, the top fine part written, to compare)
-    const bool settle_on_ =
-        exact_z_ && !rule_on_ && depth_asked() != DepthAsked::gsexact &&
-        !(getenv("KF4_PC_DECAL_SETTLE") && strcmp(getenv("KF4_PC_DECAL_SETTLE"), "0") == 0);
-    // (developers' KF4_PC_DEPTH=gsexact: the whole Z alone, pcr_prim.h's pcr_whole_depth by PCR_F_PIXEL_CLAMP)
-    const bool gs_whole_ = exact_z_ && depth_asked() == DepthAsked::gsexact;
+                          device_.get_device_features().enabled_features.shaderInt64 &&
+                          !(getenv("KF4_PC_EXACT_Z") && strcmp(getenv("KF4_PC_EXACT_Z"), "0") == 0);
     // (exact Z: the native draws' planes, worked out before the command buffer's draws; pcr_plane_pass.h. Developers'
     // KF4_PC_PLANES=0: none, the native draws' Z the interpolated one, to time the planes' cost)
     const std::unique_ptr<PlanePass> planes_ =
@@ -5519,77 +4836,11 @@ private:
             ? std::make_unique<PlanePass>(device_)
             : nullptr;
     const Buffer *planes_bound_ = nullptr; // (the planes buffer of the last batch's room: set 1's, bind_between)
-    // Developers' KF4_PC_DEPTH=layers (docs/plans/depth-by-layers.md): the depth by layers' proof of concept. The GPU's
-    // own depth test for every draw (as KF4_PC_DEPTH=gpu: no exact Z, no rule, no planes), and the draws that lie on a
-    // surface drawn before them (is_layer) drawn a little nearer, so that they win against their own surface and lose to
-    // anything really nearer: KF4_PC_LAYER_BIAS="Z[,SLOPE]", Z in the GS's Z (added to each corner's depth in the
-    // vertex shader, pcr_common.h's PCR_F_LAYER; 1 by default) and SLOPE Vulkan's depth bias slope factor in GS pixels
-    // (times the scale: the depth's steps a GS pixel times SLOPE; 0 by default). KF4_PC_LAYERS=decal (is_decal, the
-    // default) or blended (every blended draw testing GEQUAL, a covering blend's too). (Every draw so would be no change:
-    // the surface would move with its layer.)
-    const bool layers_on_ = (depth_asked() == DepthAsked::layers || depth_asked() == DepthAsked::unorm) && !exact_z_;
-    // (KF4_PC_DEPTH=unorm: as layers, with no bias unless KF4_PC_LAYER_BIAS asks for one, and the depth surfaces
-    // D16_UNORM: the GPU rounds each pixel's depth to a whole step of 1 / 65535, which for the game's 16-bit Z buffers is
-    // the GS's whole Z, so that two surfaces on one whole Z tie as on the GS and the later draw wins, early tests kept.
-    // The depth is Z / zmax for every format; the 16-bit Z formats' surfaces D16_UNORM, the others' D32F (the menus'
-    // 32-bit Z in 16 bits lost the world behind the menu: depth_format_for); no stencil, so DATE by a copy. A proof of
-    // concept, docs/plans/depth-by-layers.md)
-    const bool unorm_on_ = depth_asked() == DepthAsked::unorm && !exact_z_;
-    bool unorm_16_ = false; // (... and the device has D16_UNORM depth: choose_depth_format)
-    // (a Z's depth as every draw and clear gives it: Z * zscale, or Z / zmax at each pixel with KF4_PC_DEPTH=unorm)
-    float depth_of(uint32_t z, uint32_t zpsm) const {
-        uint32_t zmax = zpsm == 0x30 ? 0xFFFFFFFFu : zpsm == 0x31 ? 0xFFFFFFu : 0xFFFFu;
-        if (unorm_on_) {
-            return float(double(std::min(z, zmax)) / double(zmax));
-        }
-        return float(std::min(z, zmax)) * (zpsm == 0x30 ? 1.0f / 4294967296.0f : 1.0f / 16777216.0f);
-    }
-    // (and every draw's Z clamped to its Z buffer's largest at each pixel, as the GS clamps it, by the GPU's depth clamp
-    // to the viewport's depth range, rather than at its corners, which lowers a near triangle's Z across it: map 112's
-    // rock, 013's tree through a rock near the eye. KF4_PC_PIXEL_CLAMP=0: at the corners, as KF4_PC_DEPTH=gpu)
-    const bool pixel_clamp_ = layers_on_ && device_.get_device_features().enabled_features.depthClamp &&
-                              !(getenv("KF4_PC_PIXEL_CLAMP") && strcmp(getenv("KF4_PC_PIXEL_CLAMP"), "0") == 0);
-    struct LayerBias {
-        uint32_t z256 = depth_asked() == DepthAsked::unorm ? 0 : 256; // (the corners' Z more, in 1/256 of a Z: PrimPush::plane_at's place)
-        float slope = 0.0f;
-    };
-    static LayerBias layer_bias() {
-        LayerBias b;
-        if (const char *v = getenv("KF4_PC_LAYER_BIAS")) {
-            float z = 1.0f, slope = 0.0f;
-            int n = sscanf(v, "%f,%f", &z, &slope);
-            if (n >= 1) {
-                b.z256 = uint32_t(std::clamp(z, 0.0f, 65535.0f) * 256.0f + 0.5f);
-            }
-            if (n >= 2) {
-                b.slope = std::max(slope, 0.0f);
-            }
-        }
-        return b;
-    }
-    const LayerBias layer_bias_ = layer_bias();
-    enum class LayersWhich { decal, blended };
-    static LayersWhich layers_which() {
-        const char *v = getenv("KF4_PC_LAYERS");
-        return !v                          ? LayersWhich::decal
-               : strcmp(v, "blended") == 0 ? LayersWhich::blended
-                                           : LayersWhich::decal;
-    }
-    const LayersWhich layers_which_ = layers_which();
-    uint64_t counts_layers_ = 0; // (batches drawn as layers)
-    // (KF4_PC_DEPTH=layers) Whether a batch is drawn as a layer over its surface
-    bool is_layer(const Batch &b) const {
-        const DrawState &s = b.state;
-        bool geq = bits(s.test, 16, 1) != 0 && bits(s.test, 17, 2) == 2;
-        switch (layers_which_) {
-        case LayersWhich::blended:
-            return geq && bits(s.prim, 6, 1) != 0;
-        default:
-            return is_decal(b);
-        }
-    }
     std::vector<uint32_t> run_plane_at_;   // (the batch drawn: each of its runs' plane_at, or no_plane)
     uint32_t batch_planes_ = no_plane;     // (... its first plane in planes_bound_)
+    struct MsaaCounts {
+        uint64_t resolves = 0, rect_resolves = 0, expands = 0, rect_expands = 0, cutout_batches = 0, vblanks_waited = 0;
+    } counts_msaa_;
     // the depth surfaces' format, and whether DATE is by its stencil (KF4_PC_STENCIL=0: by a copy, as before)
     VkFormat depth_format_ = VK_FORMAT_D32_SFLOAT;
     bool stencil_on_ = false;
@@ -5608,24 +4859,7 @@ private:
         float zscale = 1.0f / 16777216.0f;
     } trace_;
     BufferHandle trace_buf_;
-    // ---- Developers' counters (docs/plans/depth-by-layers.md) ----
-    // KF4_PC_TIES=FILE (the depth rule on): each batch the rule tests (each run of a native batch: one draw's) counts
-    // what the rule decided for its fragments in a slot of its own (pcr_prim.h's pcr_count_ties: tested, passed, the
-    // ties, the near losses and wins, its Z's range), the slot named by trace_draw with PCR_COUNT_BIT and the slots
-    // bound where the trace's buffer is. KF4_PC_OVERDRAW=FILE: each native batch's fragment shader invocations, a
-    // pipeline statistics query around its draws. Both read back once the GPU is done with the vblank's frame (a ring of
-    // count_ring, a fence each) and written: FILE's lines (count_vblank's write_counts say what) for each vblank, the
-    // ties' details only at the vblanks KF4_PC_TIES_AT lists (every one without it; KF4_PC_TIES_ORDER=1: every slot,
-    // not only those with ties). A kept walk's runs are not drawn while counting. Developers' only: slow.
-    static constexpr uint32_t count_slots = 1u << 16, count_queries = 1u << 14, count_ring = 4;
-    static constexpr uint32_t count_bit = 0x80000000u; // (pcr_common.h's PCR_COUNT_BIT)
-    FILE *ties_out_ = nullptr, *overdraw_out_ = nullptr;
-    std::vector<uint64_t> ties_at_;
-    bool ties_order_ = false;
-    std::array<CountFrame, count_ring> count_frames_;
-    uint32_t count_at_ = 0;
-    std::vector<uint32_t> run_count_slot_; // (the batch drawn: each of its runs' slot | count_bit, or trace_.draw)
-    Program *probe_program_ = nullptr;
+    Program *probe_program_ = nullptr, *probe_ms_program_ = nullptr;
     bool decal_losses_ = false;
     const Between *between_ = nullptr;
     ImageHandle dummy_uint_, dummy_float_;
@@ -5639,6 +4873,7 @@ private:
     uint32_t aniso_ = 1;
     std::vector<std::unique_ptr<Surface>> colour_, depth_;
     TextureStore store_{store_limits()};
+    std::array<WarmImages, 9> warm_images_; // (by samples: make_warm_images')
     std::unordered_map<uint64_t, GpuTexture> textures_;
     std::unordered_map<uint64_t, SampledTexture> sampled_;
     // (by sampler_for's key; never let go: a kept walk's batches name them, drawn again on the pump's thread too)
@@ -5647,23 +4882,6 @@ private:
     const bool sampler_on_ = !getenv("KF4_PC_SAMPLER") || strcmp(getenv("KF4_PC_SAMPLER"), "0") != 0;
     // KF4_PC_SHADER_BLEND=0: a blend with no Vulkan form drawn as the nearest Vulkan blend, as before (counted)
     const bool shader_blend_on_ = !getenv("KF4_PC_SHADER_BLEND") || strcmp(getenv("KF4_PC_SHADER_BLEND"), "0") != 0;
-    // Developers' KF4_PC_PLAIN_WORLD=1, with KF4_PC_DEPTH=gpu: the world drawn as a PC game draws it, to time the floor
-    // (docs/plans/world-plain.md). The world's batches (native programs 0x000, 0x280 and 0x700 into a 32-bit colour
-    // surface; not DATE's, not one read from a surface such as the sky, none blended in the shader) go to images of
-    // their own, the size of the surface they were for: optimal layouts, attachment use alone (so compressible: DCC
-    // and HiZ), cleared by their pass's load op after each clear of the frame buffer, the GPU's depth test. The frame's surfaces never get the world, so the picture lacks it: for
-    // timing only.
-    const bool plain_asked_ = getenv("KF4_PC_PLAIN_WORLD") && strcmp(getenv("KF4_PC_PLAIN_WORLD"), "0") != 0;
-    const bool plain_on_ = plain_asked_ && !exact_z_;
-    // (=unblended: the world's batches drawn without their blend too, as a PC game draws opaque geometry, the picture's
-    // see-through parts then wrong as well; =opaque: without their blend, in the frame's surfaces as before)
-    const bool plain_unblended_ = plain_asked_ && (strcmp(getenv("KF4_PC_PLAIN_WORLD"), "unblended") == 0 ||
-                                                   strcmp(getenv("KF4_PC_PLAIN_WORLD"), "opaque") == 0);
-    const bool plain_images_ = plain_asked_ && strcmp(getenv("KF4_PC_PLAIN_WORLD"), "opaque") != 0;
-    std::unique_ptr<Surface> plain_colour_, plain_depth_;
-    bool plain_stale_ = true;             // (the frame buffer cleared since the plain images were: draw_batch)
-    bool plain_clear_ = false;            // (the plain images' next pass clears them)
-    uint64_t counts_plain_ = 0, counts_plain_clears_ = 0;
     uint64_t clut_serial_ = 0, frame_ = 0;
     HangNotes *hang_notes_ = nullptr; // (watch_hangs)
     const char *hang_who_ = "";
@@ -5746,8 +4964,7 @@ public:
                 "uploaded, %llu from surfaces, %llu missing (%llu drawn untextured); surfaces %llu made, %llu filled "
                 "from uploads, %llu with images used again; %llu uploads into surfaces, %llu copies between them; %llu "
                 "textures' copies of surfaces in images used again; %llu Z buffers cleared by another width's clear; "
-                "%llu clears drawn as rectangles cleared (%llu more left out, the same as the last); %llu decals given back "
-                "their own depth where they won\n",
+                "%llu clears drawn as rectangles cleared\n",
                 (unsigned long long)c.primitives, (unsigned long long)c.triangles, (unsigned long long)c.batches,
                 (unsigned long long)c.passes, (unsigned long long)c.native_batches,
                 (unsigned long long)c.native_draw_calls, (unsigned long long)c.textures_uploaded,
@@ -5756,8 +4973,7 @@ public:
                 (unsigned long long)c.surfaces_filled_from_uploads, (unsigned long long)c.surface_images_reused,
                 (unsigned long long)c.uploads_into_surfaces, (unsigned long long)c.copies_between_surfaces,
                 (unsigned long long)c.texture_copies_reused, (unsigned long long)counts_depth_aliases_cleared_,
-                (unsigned long long)counts_clears_, (unsigned long long)counts_clears_again_,
-                (unsigned long long)c.decals_settled);
+                (unsigned long long)counts_clears_);
         fprintf(out,
                 "[stats] pc canvas textures: %llu batches read by the GPU's sampler (%llu mipmapped, %llu anisotropic); "
                 "by the GS's read: %llu (a region mode), %llu (decoded in part); kept walks' textured batches: %llu, %llu "
@@ -5777,24 +4993,27 @@ public:
                 (unsigned long long)c.unsupported_texture_on_surface, (unsigned long long)c.unsupported_copies,
                 (unsigned long long)counts_unsupported_upload_, (unsigned long long)counts_unsupported_shape_,
                 (unsigned long long)counts_clut_not_uploads_);
+        if (samples_ > 1 || counts_msaa_.resolves || counts_msaa_.cutout_batches) {
+            fprintf(out,
+                    "[stats] pc canvas MSAA: %u samples, cut-out AA %s; %llu batches shaded at every sample; %llu "
+                    "surfaces resolved whole, %llu rectangles resolved (copies, textures, reads); %llu surfaces "
+                    "expanded into their samples whole, %llu rectangles (uploads, copies into them); %llu vblanks drawn at the old "
+                    "count while the pipelines were made\n",
+                    samples_, cutout_aa_ ? "on" : "off", (unsigned long long)counts_msaa_.cutout_batches,
+                    (unsigned long long)counts_msaa_.resolves, (unsigned long long)counts_msaa_.rect_resolves,
+                    (unsigned long long)counts_msaa_.expands, (unsigned long long)counts_msaa_.rect_expands,
+                    (unsigned long long)counts_msaa_.vblanks_waited);
+        }
         fprintf(out, "[stats] pc canvas: %llu depth surfaces let go, not drawn with for %llu vblanks\n",
                 (unsigned long long)counts_idle_depth_let_go_, (unsigned long long)IDLE_DEPTH_VBLANKS);
-        if (layers_on_) {
-            fprintf(out, "[stats] pc canvas, depth by layers (KF4_PC_DEPTH=layers): %llu batches drawn as layers\n",
-                    (unsigned long long)counts_layers_);
-        }
-        if (plain_asked_) {
-            fprintf(out, "[stats] pc canvas, plain world (KF4_PC_PLAIN_WORLD): %s; %llu batches drawn plainly, %llu clears\n",
-                    plain_on_ ? "on" : "off (it needs KF4_PC_DEPTH=gpu)", (unsigned long long)counts_plain_,
-                    (unsigned long long)counts_plain_clears_);
-        }
         // (what the GPU memory of the surfaces is made of: each surface's place in the GS's memory and its images)
         for (const auto *list : {&colour_, &depth_}) {
             for (const auto &sf : *list) {
                 const ImageCreateInfo &info = sf->image->get_create_info();
-                fprintf(out, "[stats] pc canvas surface: %s, page %u, %u pixels wide (FBW %u), %u rows, PSM 0x%02X; image %ux%u\n",
+                fprintf(out, "[stats] pc canvas surface: %s, page %u, %u pixels wide (FBW %u), %u rows, PSM 0x%02X; image %ux%u, %u "
+                             "samples%s\n",
                         sf->depth ? "depth" : "colour", sf->base_page, sf->width(), sf->fbw, sf->height, sf->psm, info.width,
-                        info.height);
+                        info.height, unsigned(info.samples), sf->ms ? ", and a multisampled image" : "");
             }
         }
         warm_print_counts();
@@ -5820,15 +5039,14 @@ void Canvas::watch_hangs(HangNotes &notes, const char *who) {
     impl_->watch_hangs(notes, who);
 }
 
+void Canvas::set_msaa(uint32_t samples, bool cutout_aa) {
+    impl_->set_msaa(samples, cutout_aa);
+}
 void Canvas::set_scale(uint32_t x_scale, uint32_t y_scale) {
     impl_->set_scale(x_scale, y_scale);
 }
 void Canvas::set_2d(int mode) {
     impl_->set_2d(mode);
-}
-void Canvas::set_font(int) {
-}
-void Canvas::set_glyphs(const GsnGlyphs &) {
 }
 void Canvas::set_sampling(int lod, uint32_t aniso) {
     impl_->set_sampling(lod, aniso);
@@ -5907,9 +5125,6 @@ void Canvas::texture_written(uint64_t tex0, uint64_t texclut) {
 void Canvas::upload(const TransferRegisters &transfer, std::span<const uint8_t> bytes) {
     impl_->upload(transfer, bytes);
 }
-void Canvas::upload_known(const TransferRegisters &transfer, std::span<const uint8_t> bytes, uint32_t block) {
-    impl_->upload(transfer, bytes, block);
-}
 void Canvas::local_copy(const TransferRegisters &transfer) {
     impl_->local_copy(transfer);
 }
@@ -5922,11 +5137,6 @@ void Canvas::read_fifo(void *dst, uint32_t qwords) {
 void Canvas::forget() {
     impl_->forget();
 }
-void Canvas::observe_native_batches(
-    std::function<void(const GsRegisterFile &, uint32_t, const NativeBatch &)> observer) {
-    impl_->native_observer_ = std::move(observer);
-}
-
 void Canvas::native_batch(const GsRegisterFile &file, uint32_t prim, const NativeBatch &batch) {
     impl_->native_batch(file, prim, batch);
 }
@@ -5938,9 +5148,6 @@ bool Canvas::trace_pixel(const PcrTraceSpot &spot) {
 }
 void Canvas::trace_draw(uint32_t draw) {
     impl_->trace_draw(draw);
-}
-void Canvas::gpu_draw(uint32_t draw) {
-    impl_->gpu_draw(draw);
 }
 void Canvas::trace_probe() {
     impl_->trace_probe();
@@ -5969,17 +5176,11 @@ void Canvas::restore(std::span<const uint8_t> vram, const TextureStore::ClutStat
 bool Canvas::scanout(CommandBuffer &cmd, const ShownRect &rect, const Image &dst) {
     return impl_->scanout(cmd, rect, dst);
 }
-std::optional<Canvas::ShownDepth> Canvas::scanout_depth(CommandBuffer &cmd, const ShownRect &rect, const Image &dst) {
-    return impl_->scanout_depth(cmd, rect, dst);
-}
-void Canvas::begin_drawing(uint64_t drawing, Jitter jitter) {
-    impl_->begin_drawing(drawing, jitter);
-}
 void Canvas::submit() {
     impl_->submit();
 }
-void Canvas::vblank(uint64_t game_vblank) {
-    impl_->vblank(game_vblank);
+void Canvas::vblank() {
+    impl_->vblank();
 }
 void Canvas::frame_taken() {
     impl_->frame_taken();

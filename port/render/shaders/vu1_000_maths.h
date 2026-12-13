@@ -2,10 +2,7 @@
 // declares `pic` (a picture between's Picture), `mesh` (the arena: four qwords a vertex) and the record's struct
 // (vu1_000_draw.h). The steps are VU1's: port/platform/vu1_hle.c is the specification.
 // PCR_ND (the PC renderer's shaders) also takes VU1's clip judgement (vu_clipped).
-#include "vu_exact.h"
-#ifndef ND_D_DIRECT // (scn_place_*.comp: d the record in its buffer, read where used, not a copy)
 Draw d;
-#endif
 
 // FTOI: toward zero, kept within what an int holds
 int ftoi(float v) {
@@ -19,16 +16,16 @@ float toward_zero(float r) {
 
 // a * b, rounded toward zero: the GPU's product, less a unit where it is past the exact one
 float vu_mul(float a, float b) {
-    VU_PRECISE float r = VU_HIDE(a * b);
-    VU_PRECISE float e = VU_HIDE(fma(a, b, -r));
+    precise float r = a * b;
+    precise float e = fma(a, b, -r);
     return e != 0.0 && (e < 0.0) != (r < 0.0) ? toward_zero(r) : r;
 }
 
 // a + b, rounded toward zero (the sum's error by Knuth's two-sum)
 float vu_add(float a, float b) {
-    VU_PRECISE float s = VU_HIDE(a + b);
-    VU_PRECISE float bb = VU_HIDE(s - a);
-    VU_PRECISE float e = VU_HIDE(VU_HIDE(a - VU_HIDE(s - bb)) + VU_HIDE(b - bb));
+    precise float s = a + b;
+    precise float bb = s - a;
+    precise float e = (a - (s - bb)) + (b - bb);
     return e != 0.0 && (e < 0.0) != (s < 0.0) ? toward_zero(s) : s;
 }
 
@@ -55,8 +52,8 @@ float vu_recip(float w) {
         return uintBitsToFloat((floatBitsToUint(w) & 0x80000000u) | 0x7FFFFFFFu);
     }
     float aw = abs(w);
-    VU_PRECISE float r = VU_HIDE(1.0 / aw);
-    VU_PRECISE float e = VU_HIDE(fma(-aw, r, 1.0));
+    precise float r = 1.0 / aw;
+    precise float e = fma(-aw, r, 1.0);
     r = fma(r, e, r);
     for (int i = 0; i < 2; i++) {
         float up = uintBitsToFloat(floatBitsToUint(r) + 1u);
@@ -101,7 +98,7 @@ uvec4 lit_colour(uint at) {
 struct Place {
     int x, y, z;
     float q;
-#if defined(ND_STANDALONE) || defined(PCR_PLANES) || defined(SCN_PLACE)
+#if defined(ND_STANDALONE) || defined(PCR_PLANES)
     float zf; // (the shader) Z before FTOI4: what the scene's depth is made of, unrounded
 #endif
 };
@@ -113,7 +110,7 @@ Place vu_place(uint at) {
     p.x = ftoi(vu_mul(c.x, p.q) * 16.0);
     p.y = ftoi(vu_mul(c.y, p.q) * 16.0);
     p.z = ftoi(vu_mul(c.z, p.q) * 16.0);
-#if defined(ND_STANDALONE) || defined(PCR_PLANES) || defined(SCN_PLACE)
+#if defined(ND_STANDALONE) || defined(PCR_PLANES)
     p.zf = vu_mul(c.z, p.q);
 #endif
     return p;
@@ -126,9 +123,9 @@ uint gs_z(Place p) {
 
 // n / (dh + dl), the float nearest it: the GPU's quotient, less its remainder's share
 float div_nearest(float n, float dh, float dl) {
-    VU_PRECISE float r = VU_HIDE(n / dh);
+    precise float r = n / dh;
     for (int i = 0; i < 2; i++) {
-        VU_PRECISE float e = VU_HIDE(VU_HIDE(fma(-r, dh, n)) - VU_HIDE(r * dl));
+        precise float e = fma(-r, dh, n) - r * dl;
         r = r + e / dh;
     }
     return r;
@@ -136,8 +133,8 @@ float div_nearest(float n, float dh, float dl) {
 
 // (X - cx) / (q sx): a place in the view across, from the screen's (frame_interp.c's (X - cx) depth / sx)
 float view_place(float n, float q, float s) {
-    VU_PRECISE float dh = VU_HIDE(q * s);
-    VU_PRECISE float dl = VU_HIDE(fma(q, s, -dh));
+    precise float dh = q * s;
+    precise float dl = fma(q, s, -dh);
     return div_nearest(n, dh, dl);
 }
 
@@ -229,7 +226,7 @@ Moved moved(uint at, Place p) {
     return r;
 }
 
-#if defined(PC_DRAW) || defined(PCR_ND) || defined(SCN_PLACE)
+#if defined(PC_DRAW) || defined(PCR_ND)
 // VU1's clip judgement of a place (nd_plan_vertex_vu): past the guard band (2047 about the 2048 middle) in X or Y, or Z
 // below 0
 bool vu_clipped(uint at) {

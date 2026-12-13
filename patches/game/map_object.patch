@@ -73,7 +73,7 @@ index 22c57f5f873812a6442640267f8592f88c9d1da3..2abd2ff5a45b1a599021b655fc66ce73
          bit = game_status.bit1;
          game_status.bit1 = 1;
 diff --git a/src/game/map_object/door.c b/src/game/map_object/door.c
-index ca11e10ff92986756121d2db0239f82cd2f37acd..3b975964d7b4ebe2cc384240012513d10cd3fa47 100644
+index ca11e10ff92986756121d2db0239f82cd2f37acd..b3e4539659747ca1d43410cdeab2d1950a4def03 100644
 --- a/src/game/map_object/door.c
 +++ b/src/game/map_object/door.c
 @@ -1,6 +1,7 @@
@@ -84,7 +84,7 @@ index ca11e10ff92986756121d2db0239f82cd2f37acd..3b975964d7b4ebe2cc384240012513d1
  
  void Vector_Copy(void *, void *);
  void MapObject_UpdateOpeningDoor(MapObject *);
-@@ -15,11 +16,35 @@ void ModelMatrix_Build(ModelInstance *, Vector4 *, Vector4 *, f32 *);
+@@ -15,8 +16,10 @@ void ModelMatrix_Build(ModelInstance *, Vector4 *, Vector4 *, f32 *);
  void ModelMatrix_BuildPartLocal(ModelInstance *, ModelPart *, ModelPart *);
  void Model_MultiplyChildMatrices(ModelPart *);
  void sceVu0CopyMatrix(void *, void *);
@@ -97,49 +97,6 @@ index ca11e10ff92986756121d2db0239f82cd2f37acd..3b975964d7b4ebe2cc384240012513d1
  extern u8 item_counts[];
  extern float player_state[];
  
-+/* PC: the one door --door-speed leaves at the PS2's speed: "the black door" in map 0x22 (The Mansion of Howling
-+   Winds, Interior), object definition 194, at (4400, 640, -350). */
-+#include "map/map.h"
-+extern s32 current_map_slot;
-+extern MapSlot map_slots[];
-+
-+static int DoorKeepsOriginalSpeed(MapObject *object) {
-+    MapObjectUnk08 *source = object->source;
-+
-+    return map_slots[current_map_slot & 1].tag == 0x22 && source->def_index == 194 && source->position.x == 4400.0f &&
-+           source->position.y == 640.0f && source->position.z == -350.0f;
-+}
-+
-+/* PC: --door-speed (port/host.h): the animation's steps this game frame, not past its end */
-+static void StepDoorAnim(MapObject *object) {
-+    int steps = DoorKeepsOriginalSpeed(object) ? 1 : port_door_speed();
-+
-+    do {
-+        ((int (*)(char *))MapObject_StepAnim)((char *)object); // match: it returns a value
-+    } while (--steps > 0 && MODEL_CHANNEL(object->model)->frame != 0);
-+}
-+
- /* Start handler of the door-like kinds: closed (animation 4) or already open
-    (animation 5). Kind 6 remembers where its second part sits and, when it starts
-    open, is run until it gets there. */
-@@ -118,7 +143,7 @@ void MapObject_UpdateOpeningDoor(MapObject *object) {
-         work->timer--;
-     }
-     if (MODEL_CHANNEL(object->model)->frame != 0) {
--        ((int (*)(char *))MapObject_StepAnim)((char *)object); // match: it returns a value
-+        StepDoorAnim(object);
-         kind = object->definition->kind;
-         if (kind == 6) {
-             Vector_Subtract(&delta, object->model->parts[1].position, work);
-@@ -193,7 +218,7 @@ void MapObject_UpdateClosingDoor(MapObject *object) {
-         work->timer--;
-     }
-     if (MODEL_CHANNEL(object->model)->frame != 0) {
--        ((int (*)(char *))MapObject_StepAnim)((char *)object); // match: it returns a value
-+        StepDoorAnim(object);
-         if (object->definition->kind == 6) {
-             Vector_Subtract(&delta, object->model->parts[1].position, work);
-             sine = sinf(-object->model->rotation.y);
 diff --git a/src/game/map_object/fade.c b/src/game/map_object/fade.c
 index b05ea38ab06a70cba70cd70a8d9079ef2c902800..8c7a16a37718d992e72f114cb25b030b1b96abe1 100644
 --- a/src/game/map_object/fade.c
@@ -187,7 +144,7 @@ index 9a588f29bf8faf3a2c193f5c5fa8ebf9c4ad7203..7c9aa87feec6b946fb176acd99967e9f
  
  /* Start handler of the light kind: makes a light of the colour in its source at
 diff --git a/src/game/map_object/map_object.c b/src/game/map_object/map_object.c
-index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a6842889f 100644
+index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..73503fb269c4acf90e7834e12f1755a462b086e3 100644
 --- a/src/game/map_object/map_object.c
 +++ b/src/game/map_object/map_object.c
 @@ -9,8 +9,9 @@
@@ -261,35 +218,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
          if (in_use) {
              MapObject_Activate(object);
          } else {
-@@ -314,6 +330,10 @@ static inline s32 map_object_count(s32 map) {
-     return 0;
- }
- 
-+int DrawDistance_RecordBehind(const void *record); /* PC (game/draw_distance.c) */
-+void DrawDistance_MarkObjectBehind(const MapObject *object); /* PC (game/draw_distance.c) */
-+void DrawDistance_KeepObjectsBehind(void); /* PC (game/draw_distance.c) */
-+
- /* Updates the map objects of both maps once a frame: remembers where each was,
-    runs the step handler of its kind (map_object_step_handlers) and the kind's every-frame
-    handler (map_object_update_hooks), works out whether it is in view, and starts or stops
-@@ -339,6 +359,7 @@ void MapObject_UpdateAll(void) {
-     f32 delta_z;
- 
-     if (suspended_updates[0] & 8) {
-+        DrawDistance_KeepObjectsBehind(); /* PC: as what is in view, they stay as they were */
-         return;
-     }
-     period = 60; // match: the divisor is a variable
-@@ -387,6 +408,8 @@ void MapObject_UpdateAll(void) {
-                     }
-                 } else if (record->record_flags & 0x4000000) {
-                     object->state_flags |= MAP_OBJECT_IN_VIEW;
-+                } else if (DrawDistance_RecordBehind(record)) { /* PC: in view but for being behind the player */
-+                    DrawDistance_MarkObjectBehind(object); /* drawn for the pictures between (game/draw_distance.c) */
-                 }
-             }
-             source = object->source;
-@@ -440,6 +463,8 @@ void MapObject_Signal(MapObject *object, int signal) {
+@@ -440,6 +456,8 @@ void MapObject_Signal(MapObject *object, int signal) {
  #define RECORD_FLAGS(object) (((MapDrawRecord *)(object)->map_record)->flags)
  #define RECORD_MAP(object) ((u8)(((MapRecord *)(object)->map_record)->record_flags >> 27) & 1)
  
@@ -298,7 +227,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
  /* Draws the map objects of both maps (or of one, when only_one is set): first
     the jointed ones, then the plain ones. While the player wears item 0x9D the
     objects that allow it are lit with their light blocks blended towards
-@@ -455,7 +480,8 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
+@@ -455,7 +473,8 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
      MapObject *object;
  
      glow_item_was_worn = glow_item_worn;
@@ -308,7 +237,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
      if (glow_item_was_worn != glow_item_worn) {
          glow_frame = 0;
      } else if (glow_item_was_worn != 0) {
-@@ -518,7 +544,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
+@@ -518,7 +537,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
              continue;
          }
          for (object = jointed_draw_list[map]; object != NULL; object = object->next_in_draw_list) {
@@ -317,7 +246,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
                  continue;
              }
              if (mode != 0 && !(RECORD_FLAGS(object) & 0x20)) {
-@@ -535,19 +561,19 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
+@@ -535,19 +554,19 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
              }
              if ((MAP_OBJECT_DEF_WORD(object) & 0x4000) && glow_item_worn != 0) {
                  if ((s8)object->source->spawn_flags.bytes[5] != -1) {
@@ -343,7 +272,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
                  }
              }
              if ((s8)object->source->spawn_flags.bytes[4] != -1) {
-@@ -557,6 +583,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
+@@ -557,6 +576,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
              } else {
                  object->model->fog_block = &map_draw_state.fog_blocks[RECORD_MAP(object)][((MapDrawRecord *)object->map_record)->fog_block_index];
              }
@@ -351,7 +280,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
              if (object->definition->kind == 9) {
                  LinkedPoint_FindHitsExclude(object->model, *(s16 *)object->work);
              } else if (object->source->linked_point_owner != 0 && object->source->linked_point_owner != 0xFF) {
-@@ -564,7 +591,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
+@@ -564,7 +584,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
              } else {
                  LinkedPoint_FindHitsForOwner(object->model, ((MapRecordInfo *)object->map_record)->flag_block_bit);
              }
@@ -360,7 +289,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
                  DrawList_Add(object->model, 0, mode);
              } else {
                  ModelTexture_SendForModel(object->model);
-@@ -577,7 +604,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
+@@ -577,7 +597,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
              continue;
          }
          for (object = plain_draw_list[map]; object != NULL; object = object->next_in_draw_list) {
@@ -369,7 +298,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
                  continue;
              }
              if (mode != 0 && !(RECORD_FLAGS(object) & 0x20)) {
-@@ -594,19 +621,19 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
+@@ -594,19 +614,19 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
              }
              if ((MAP_OBJECT_DEF_WORD(object) & 0x4000) && glow_item_worn != 0) {
                  if ((s8)object->source->spawn_flags.bytes[5] != -1) {
@@ -395,7 +324,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
                  }
              }
              if ((s8)object->source->spawn_flags.bytes[4] == -1) {
-@@ -618,6 +645,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
+@@ -618,6 +638,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
              } else {
                  object->model->fog_block = &map_draw_state.fog_blocks[MAP_OBJECT_BYTES(object)->map_slot & 1][(s8)object->source->spawn_flags.bytes[4]];
              }
@@ -403,7 +332,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
              if (object->definition->kind == 9) {
                  LinkedPoint_FindHitsExclude(object->model, *(s16 *)object->work);
              } else if (object->source->linked_point_owner != 0 && object->source->linked_point_owner != 0xFF) {
-@@ -625,7 +653,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
+@@ -625,7 +646,7 @@ void MapObject_DrawAll(int mode, int only_one, int which) {
              } else {
                  LinkedPoint_FindHitsForOwner(object->model, ((MapRecordInfo *)object->map_record)->flag_block_bit);
              }
@@ -412,7 +341,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
                  DrawList_Add(object->model, 0, mode);
              } else {
                  ModelTexture_SendForModel(object->model);
-@@ -719,6 +747,7 @@ s16 MapObject_StartAnim(MapObject *object, int anim) {
+@@ -719,6 +740,7 @@ s16 MapObject_StartAnim(MapObject *object, int anim) {
      channel->frame = 0;
      channel->frame_fixed = 0;
      MapObject_StepAnim(object);
@@ -420,7 +349,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
  }
  
  /* Advances a map object's animation one frame, starting the sounds tied to the
-@@ -740,8 +769,9 @@ int MapObject_StepAnim(MapObject *object) {
+@@ -740,8 +762,9 @@ int MapObject_StepAnim(MapObject *object) {
                      Sound_PlayCommonAt(range, anim->sound, &model->position);
                      break;
                  case 1:
@@ -432,7 +361,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
                      break;
                  case 2:
                      Sound_StartTaggedAt((u8)next_sound_channel + 0x20, anim->sound, object->definition->sound_falloff_mode, range, (Vector4Arg *)&model->position);
-@@ -787,7 +817,7 @@ void MapObject_MarkEmptied(MapObject *object) {
+@@ -787,7 +810,7 @@ void MapObject_MarkEmptied(MapObject *object) {
      u8 kind = object->definition->kind;
  
      if ((kind == 3 || kind == MAP_OBJECT_KIND_CHEST || kind == MAP_OBJECT_KIND_CONTAINER) &&
@@ -441,7 +370,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
          object->state_flags |= MAP_OBJECT_EMPTIED;
      }
  }
-@@ -800,7 +830,7 @@ void MapObject_MarkEmptiedById(int map, int object_id) {
+@@ -800,7 +823,7 @@ void MapObject_MarkEmptiedById(int map, int object_id) {
      if (object != NULL) {
          kind = object->definition->kind;
          if ((kind == 3 || kind == MAP_OBJECT_KIND_CHEST || kind == MAP_OBJECT_KIND_CONTAINER) &&
@@ -450,7 +379,7 @@ index 64221aae8f399eaa16b987a25b3ac51dd54b45a6..c008f1cae3e97032d89b493767caa85a
              object->state_flags |= MAP_OBJECT_EMPTIED;
          }
      }
-@@ -862,11 +892,11 @@ void MapObject_DrawModel(int *model) {
+@@ -862,11 +885,11 @@ void MapObject_DrawModel(int *model) {
  void MapObject_DrawModelWithAlpha(ModelInstance *model) {
      Packet_BeginGsRegisters();
      if (model->alpha < 128.0f) {

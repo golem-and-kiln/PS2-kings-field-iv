@@ -1,6 +1,6 @@
 /* The disc (port/include/port/platform.h): the user's own copy, read by sector as the drive reads it.
 
-   A disc image (port/disc_image.h: an .iso, or a .chd) is read as it is: its sector numbers are the disc's. An extracted disc (a
+   An ISO 9660 image (.iso) is read as it is: its sector numbers are the disc's. An extracted disc (a
    folder holding SYSTEM.CNF, DATA\ and so on) has no sector numbers, so each of its files is given a
    run of sectors of its own, in path order; the game only ever reads a file through the sector
    sceCdSearchFile gave it (KF4.DAT's members are found by their offset from its first sector), so any
@@ -27,15 +27,10 @@
 #include <pthread.h>
 #endif
 
-#include "port/disc_image.h"
-#include "port/disc_members.h"
-#include "port/disc_release.h"
 #include "port/host.h"
-#include "port/iso9660.h"
 #include "port/platform.h"
 #include "port/profile.h"
 #include "port/settings.h"
-#include "port/zones.h"
 
 typedef struct {
     char *path;       /* ISO 9660 path without the version: "\DATA\KF4.DAT" (or KF4.DAT's "\DATA\KF4.DAT:name") */
@@ -45,7 +40,7 @@ typedef struct {
     int is_member;    /* a KF4.DAT member: in the names, never searched or read on its own */
 } DiscFile;
 
-static DiscImage *image; /* a disc image, or NULL for a folder */
+static FILE *image;      /* an ISO image, or NULL for a folder */
 static DiscFile *files;
 static int file_count;
 static int file_capacity;
@@ -54,28 +49,6 @@ static uint32_t disc_sectors; /* the sectors the disc has */
 /* the extracted disc's file open last, kept open for the reads that follow */
 static FILE *open_host_file;
 static const DiscFile *open_host_entry;
-
-/* Archive members a mod replaces (port_disc_replace_member, port/platform/mods.c): served from memory at
-   sectors past the disc's end, and KF4.DAT's table is changed as it is read so that the game finds them there */
-typedef struct {
-    uint32_t entry;       /* the member's row in KF4.DAT's table */
-    unsigned char *data;  /* the new contents, padded with zeros to whole sectors */
-    uint32_t size;
-    uint32_t lsn;         /* its first sector, past the disc's end */
-} Replacement;
-
-static Replacement *replacements;
-static int replacement_count;
-static uint32_t archive_lsn;   /* KF4.DAT's first sector (0: not found) */
-static uint32_t virtual_end;   /* the sector after the last replacement's (0: none yet) */
-static void patch_archive_table(uint32_t lsn, uint32_t sectors, unsigned char *buffer);
-
-/* the archive played from (port/include/port/disc_release.h): the game's "\DATA\KF4.DAT" and movies are read as
-   its; archive.path NULL until port_disc_open has chosen */
-static DiscArchive archive;
-static const DiscRelease *release; /* NULL: a release not in the table */
-static PortDiscInfo disc_info;
-static char disc_boot[32];
 
 static char *copy_string(const char *s) {
     size_t n = strlen(s) + 1;
@@ -106,49 +79,94 @@ static void add_file(const char *path, const char *host_path, uint32_t lsn, uint
     f->is_member = is_member;
 }
 
-/* a read from the disc: ok as port_disc_read returns it; unread, the sectors in it given as zeros because the
-   image or a file of an extracted disc could not be read (not the bytes after a file's end) */
-typedef struct {
-    int ok;
-    uint32_t unread;
-} DiscRead;
+static int seek_image(uint64_t offset) {
+#ifdef _WIN32
+    return _fseeki64(image, (__int64)offset, SEEK_SET);
+#else
+    return fseeko(image, (off_t)offset, SEEK_SET);
+#endif
+}
 
-static DiscRead read_image(uint32_t lsn, uint32_t sectors, void *buffer) {
-    uint32_t read = disc_image_read(image, lsn, sectors, buffer);
-    DiscRead result = {read > 0, sectors - read};
+static int read_image(uint32_t lsn, uint32_t sectors, void *buffer) {
+    size_t bytes = (size_t)sectors * DISC_SECTOR_SIZE;
+    size_t got;
 
-    return result;
+    if (seek_image((uint64_t)lsn * DISC_SECTOR_SIZE) != 0) {
+        return 0;
+    }
+    got = fread(buffer, 1, bytes, image);
+    if (got < bytes) {
+        memset((unsigned char *)buffer + got, 0, bytes - got);
+    }
+    return got > 0;
 }
 
 static uint32_t le32(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* ---- A disc image ----------------------------------------------------------------------------- */
-static void add_image_file(void *context, const char *path, uint32_t lsn, uint32_t size) {
-    (void)context;
-    add_file(path, NULL, lsn, size, 0);
+/* ---- An ISO 9660 image ------------------------------------------------------------------------ */
+static void walk_iso_directory(const char *dir_path, uint32_t lsn, uint32_t size, int depth) {
+    unsigned char *data;
+    uint32_t sectors = (size + DISC_SECTOR_SIZE - 1) / DISC_SECTOR_SIZE;
+    uint32_t offset = 0;
+
+    if (depth > 8 || sectors == 0) {
+        return;
+    }
+    data = malloc((size_t)sectors * DISC_SECTOR_SIZE);
+    if (data == NULL || !read_image(lsn, sectors, data)) {
+        PORT_FATAL("cannot read the disc's directory at sector %u", lsn);
+    }
+    while (offset < size) {
+        const unsigned char *record = data + offset;
+        unsigned length = record[0];
+        char name[256];
+        char path[512];
+        unsigned name_length;
+        unsigned i;
+
+        if (length == 0) {
+            /* records do not cross a sector: the rest of this one is empty */
+            offset = (offset / DISC_SECTOR_SIZE + 1) * DISC_SECTOR_SIZE;
+            continue;
+        }
+        name_length = record[32];
+        if (!(name_length == 1 && (record[33] == 0 || record[33] == 1))) {
+            for (i = 0; i < name_length && i < sizeof(name) - 1; i++) {
+                name[i] = (char)record[33 + i];
+            }
+            name[i] = 0;
+            /* the version (";1") is not part of the name kept */
+            if (strchr(name, ';')) {
+                *strchr(name, ';') = 0;
+            }
+            snprintf(path, sizeof(path), "%s\\%s", dir_path, name);
+            if (record[25] & 2) {
+                walk_iso_directory(path, le32(record + 2), le32(record + 10), depth + 1);
+            } else {
+                add_file(path, NULL, le32(record + 2), le32(record + 10), 0);
+            }
+        }
+        offset += length;
+    }
+    free(data);
 }
 
-static void open_image(const char *path) {
-    FILE *file = fopen(path, "rb");
-    DiscImageResult opened;
+static void open_iso(const char *path) {
+    unsigned char pvd[DISC_SECTOR_SIZE];
+    const unsigned char *root;
 
-    if (file == NULL) {
+    image = fopen(path, "rb");
+    if (image == NULL) {
         PORT_FATAL("cannot open the disc image %s", path);
     }
-    opened = disc_image_open(file, &image);
-    if (opened != DISC_IMAGE_OK) {
-        PORT_FATAL("cannot read the disc image %s: %s", path, disc_image_result_text(opened));
+    if (!read_image(16, 1, pvd) || pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) {
+        PORT_FATAL("%s is not an ISO 9660 image", path);
     }
-    switch (iso9660_list(image, &disc_sectors, add_image_file, NULL)) {
-    case ISO9660_OK:
-        break;
-    case ISO9660_NOT_ISO:
-        PORT_FATAL("%s (%s) holds no ISO 9660 disc", path, disc_image_format(image));
-    case ISO9660_BAD_DIRECTORY:
-        PORT_FATAL("cannot read the directories of the disc image %s", path);
-    }
+    disc_sectors = le32(pvd + 80);
+    root = pvd + 156;
+    walk_iso_directory("", le32(root + 2), le32(root + 10), 0);
 }
 
 /* ---- An extracted disc ------------------------------------------------------------------------ */
@@ -250,7 +268,6 @@ static void list_archive(void) {
     if (!port_disc_find("\\DATA\\KF4.DAT", &lsn, &size)) {
         return;
     }
-    archive_lsn = lsn;
     toc = malloc(0x20000);
     if (toc == NULL || !port_disc_read(lsn, 0x20000 / DISC_SECTOR_SIZE, toc)) {
         free(toc);
@@ -280,59 +297,7 @@ static int compare_lsn(const void *a, const void *b) {
     return x->is_member - y->is_member;
 }
 
-/* the disc's SYSTEM.CNF read whole (at most 4 KB) into text; its size, 0 when it has none */
-static size_t read_system_cnf(char *text, size_t size) {
-    unsigned char sectors[2 * DISC_SECTOR_SIZE];
-    uint32_t lsn, file_size;
-
-    if (!port_disc_find("\\SYSTEM.CNF", &lsn, &file_size) || file_size == 0 || !port_disc_read(lsn, 2, sectors)) {
-        return 0;
-    }
-    if (file_size > size) {
-        file_size = (uint32_t)size;
-    }
-    if (file_size > sizeof(sectors)) {
-        file_size = sizeof(sectors);
-    }
-    memcpy(text, sectors, file_size);
-    return file_size;
-}
-
-static int disc_has_file(const char *path, void *context) {
-    (void)context;
-    return port_disc_find(path, NULL, NULL);
-}
-
-/* Chooses the archive to play from: the one in the language asked for, else English, else the disc's first */
-static int choose_archive(const char *language_code) {
-    DiscArchive archives[DISC_LANGUAGE_COUNT];
-    DiscLanguage wanted = DISC_LANGUAGE_ENGLISH;
-    char system_cnf[4096];
-    size_t size = read_system_cnf(system_cnf, sizeof(system_cnf));
-    int count;
-
-    disc_boot_of(system_cnf, size, disc_boot, sizeof(disc_boot));
-    count = disc_archives_of(disc_boot, disc_has_file, NULL, archives);
-    if (count == 0) {
-        return 0;
-    }
-    if (language_code != NULL && language_code[0] != 0 && !disc_language_from_code(language_code, &wanted)) {
-        fprintf(stderr, "[disc] no language \"%s\": English if the disc has it\n", language_code);
-    }
-    archive = disc_archive_choose(archives, count, wanted);
-    release = disc_release_by_boot(disc_boot);
-    disc_info.boot = disc_boot;
-    disc_info.serial = release != NULL ? release->serial : "";
-    disc_info.region = release != NULL ? release->region : "";
-    disc_info.language = archive.language;
-    disc_info.languages = 0;
-    for (int i = 0; i < count; i++) {
-        disc_info.languages |= 1u << archives[i].language;
-    }
-    return 1;
-}
-
-void port_disc_open(const char *path, const char *language) {
+void port_disc_open(const char *path) {
     struct stat info;
 
     if (path == NULL) {
@@ -348,43 +313,15 @@ void port_disc_open(const char *path, const char *language) {
         walk_folder("", path, 0);
         disc_sectors = next_folder_lsn;
     } else {
-        open_image(path);
+        open_iso(path);
     }
-    if (!port_disc_find("\\SYSTEM.CNF", NULL, NULL) || !choose_archive(language)) {
-        PORT_FATAL("%s is not King's Field IV's disc (no SYSTEM.CNF, or no DATA\\KF4.DAT)", path);
+    if (!port_disc_find("\\SYSTEM.CNF", NULL, NULL) || !port_disc_find("\\DATA\\KF4.DAT", NULL, NULL)) {
+        PORT_FATAL("%s is not King's Field IV's disc (no SYSTEM.CNF or DATA\\KF4.DAT)", path);
     }
     list_archive();
     qsort(files, (size_t)file_count, sizeof(DiscFile), compare_lsn);
-    fprintf(stderr, "[disc] %s: %s, %d files and archive members\n", path, image ? disc_image_format(image) : "folder",
+    fprintf(stderr, "[disc] %s: %s, %d files and archive members\n", path, image ? "ISO image" : "folder",
             file_count);
-    fprintf(stderr, "[disc] %s (%s%s%s), playing %s from %s\n", disc_boot[0] ? disc_boot : "no SYSTEM.CNF boot",
-            disc_info.serial[0] ? disc_info.region : "a release Holyland does not know",
-            disc_info.serial[0] ? " release " : "", disc_info.serial, disc_language_name(archive.language),
-            archive.path);
-}
-
-const char *port_disc_played(void) {
-    static char played[32];
-    const PortDiscInfo *info = port_disc_info();
-
-    snprintf(played, sizeof(played), "%s %s", info->serial != NULL ? info->serial : "",
-             disc_language_code((DiscLanguage)info->language));
-    return played;
-}
-
-const PortDiscInfo *port_disc_info(void) {
-    return &disc_info;
-}
-
-int port_disc_has_member(const char *name) {
-    char listed_form[0x40];
-    size_t i;
-
-    for (i = 0; name[i] != 0 && i + 1 < sizeof(listed_form); i++) {
-        listed_form[i] = name[i] == '\\' ? '/' : name[i];
-    }
-    listed_form[i] = 0;
-    return port_disc_find_member(listed_form, NULL, NULL);
 }
 
 /* Compares an ISO 9660 path with a listed one: any case, '/' or '\', the version (";1") left out. */
@@ -405,15 +342,9 @@ static int same_path(const char *wanted, const char *listed) {
     }
 }
 
-int port_disc_find(const char *game_path, uint32_t *lsn, uint32_t *size) {
-    char path[256];
+static int find_exact(const char *path, uint32_t *lsn, uint32_t *size) {
     int i;
 
-    if (archive.path != NULL) {
-        disc_archive_path(release, &archive, game_path, path, sizeof(path));
-    } else {
-        snprintf(path, sizeof(path), "%s", game_path);
-    }
     for (i = 0; i < file_count; i++) {
         if (!files[i].is_member && same_path(path, files[i].path)) {
             if (lsn) {
@@ -424,6 +355,26 @@ int port_disc_find(const char *game_path, uint32_t *lsn, uint32_t *size) {
             }
             return 1;
         }
+    }
+    return 0;
+}
+
+int port_disc_find(const char *path, uint32_t *lsn, uint32_t *size) {
+    if (find_exact(path, lsn, size)) {
+        return 1;
+    }
+    /* PAL disc compatibility (SLES_509.20 uses IOPRP242.IMG, KF4_ENG.DAT, KF4OP_E.PSS, KF4ED_E.PSS) */
+    if (same_path(path, "\\IOPRP224.IMG")) {
+        return find_exact("\\IOPRP242.IMG", lsn, size);
+    }
+    if (same_path(path, "\\DATA\\KF4.DAT")) {
+        return find_exact("\\DATA\\KF4_ENG.DAT", lsn, size);
+    }
+    if (same_path(path, "\\DATA\\KF4OP.PSS")) {
+        return find_exact("\\DATA\\KF4OP_E.PSS", lsn, size);
+    }
+    if (same_path(path, "\\DATA\\KF4ED.PSS")) {
+        return find_exact("\\DATA\\KF4ED_E.PSS", lsn, size);
     }
     return 0;
 }
@@ -482,90 +433,32 @@ static pthread_mutex_t read_lock = PTHREAD_MUTEX_INITIALIZER;
 #define READ_UNLOCK() pthread_mutex_unlock(&read_lock)
 #endif
 
-static DiscRead disc_read(uint32_t lsn, uint32_t sectors, void *buffer);
-static DiscRead disc_read_sectors(uint32_t lsn, uint32_t sectors, void *buffer);
+static int disc_read(uint32_t lsn, uint32_t sectors, void *buffer);
 
 double port_hitch_disc_ms; /* (KF4_HITCH_MS, measure) */
 uint64_t port_hitch_disc_bytes;
 
-/* (with the read lock) The first reads that gave zeros for sectors that could not be read, in the log: a damaged
-   or cut-short image or a missing file, which the game would otherwise parse as zeros without a word */
-static void log_unread(uint32_t lsn, uint32_t sectors, DiscRead result) {
-    enum { LOGGED_MOST = 8 };
-    static int logged;
-
-    if (result.ok && result.unread == 0) {
-        return;
-    }
-    if (logged >= LOGGED_MOST) {
-        return;
-    }
-    logged++;
-    fprintf(stderr, "[disc] sectors %u..%u: %u could not be read, given as zeros (a damaged or cut-short image?)%s\n",
-            lsn, lsn + sectors - 1, result.ok ? result.unread : sectors,
-            logged == LOGGED_MOST ? "; no more of these logged" : "");
-}
-
 int port_disc_read(uint32_t lsn, uint32_t sectors, void *buffer) {
-    DiscRead result;
+    int result;
     double t0 = port_wall_seconds();
-    static ZoneId zone;
-    int zoned;
 
-    if (zone == ZONE_NONE) {
-        zone = port_zone_id("disc read", ZONE_WAIT); /* (any thread: the same id each time, a race to name it harmless) */
-    }
-    zoned = port_zone_begin(zone);
     READ_LOCK();
     result = disc_read(lsn, sectors, buffer);
-    log_unread(lsn, sectors, result);
     READ_UNLOCK();
-    if (zoned) {
-        port_zone_end(zone);
-    }
     port_hitch_disc_ms += (port_wall_seconds() - t0) * 1e3;
     port_hitch_disc_bytes += (uint64_t)sectors * 2048;
-    return result.ok;
-}
-
-/* (with the read lock) sectors past the disc's end: the replaced members' (port_disc_replace_member) */
-static int read_replaced(uint32_t lsn, uint32_t sectors, unsigned char *out) {
-    for (; sectors > 0; sectors--, lsn++, out += DISC_SECTOR_SIZE) {
-        int i;
-
-        memset(out, 0, DISC_SECTOR_SIZE);
-        for (i = 0; i < replacement_count; i++) {
-            const Replacement *r = &replacements[i];
-            uint32_t count = (r->size + DISC_SECTOR_SIZE - 1) / DISC_SECTOR_SIZE;
-
-            if (lsn >= r->lsn && lsn < r->lsn + count) {
-                memcpy(out, r->data + (size_t)(lsn - r->lsn) * DISC_SECTOR_SIZE, DISC_SECTOR_SIZE);
-                break;
-            }
-        }
-    }
-    return 1;
-}
-
-static DiscRead disc_read(uint32_t lsn, uint32_t sectors, void *buffer) {
-    DiscRead result = {1, 0};
-
-    if (lsn >= disc_sectors) {
-        /* past the disc's end: the replaced members, if any */
-        result.ok = lsn < virtual_end ? read_replaced(lsn, sectors, buffer) : 0;
-        return result;
-    }
-    result = disc_read_sectors(lsn, sectors, buffer);
-    if (result.ok && replacement_count > 0) {
-        patch_archive_table(lsn, sectors, buffer);
+    if (port_profile_on()) {
+        port_profile_add(PROFILE_DISC, (uint64_t)((port_wall_seconds() - t0) * 1e9));
     }
     return result;
 }
 
-static DiscRead disc_read_sectors(uint32_t lsn, uint32_t sectors, void *buffer) {
+static int disc_read(uint32_t lsn, uint32_t sectors, void *buffer) {
     unsigned char *out = buffer;
-    DiscRead result = {1, 0};
 
+    if (lsn >= disc_sectors) {
+        return 0;
+    }
     if (image != NULL) {
         return read_image(lsn, sectors, buffer);
     }
@@ -574,7 +467,6 @@ static DiscRead disc_read_sectors(uint32_t lsn, uint32_t sectors, void *buffer) 
         const DiscFile *f = host_file_at(lsn);
         uint32_t run;
         size_t want, got = 0;
-        uint64_t in_file;
 
         if (f == NULL) {
             memset(out, 0, DISC_SECTOR_SIZE);
@@ -591,12 +483,6 @@ static DiscRead disc_read_sectors(uint32_t lsn, uint32_t sectors, void *buffer) 
             run = 1;
         }
         want = (size_t)run * DISC_SECTOR_SIZE;
-        /* (the file's own bytes in the run: the rest of its last sector is zeros on the disc too) */
-        in_file = (uint64_t)(lsn - f->lsn) * DISC_SECTOR_SIZE;
-        in_file = f->size > in_file ? f->size - in_file : 0;
-        if (in_file > want) {
-            in_file = want;
-        }
         if (open_host_entry != f) {
             if (open_host_file != NULL) {
                 fclose(open_host_file);
@@ -615,14 +501,11 @@ static DiscRead disc_read_sectors(uint32_t lsn, uint32_t sectors, void *buffer) 
         if (got < want) {
             memset(out + got, 0, want - got);
         }
-        if (got < in_file) {
-            result.unread += (uint32_t)((in_file - got + DISC_SECTOR_SIZE - 1) / DISC_SECTOR_SIZE);
-        }
         out += want;
         lsn += run;
         sectors -= run;
     }
-    return result;
+    return 1;
 }
 
 const char *port_disc_name_at(uint32_t lsn, uint32_t *first_lsn) {
@@ -646,127 +529,4 @@ const char *port_disc_name_at(uint32_t lsn, uint32_t *first_lsn) {
         *first_lsn = files[found].lsn;
     }
     return files[found].path;
-}
-
-
-static int strcasecmp_port(const char *a, const char *b) {
-    for (;; a++, b++) {
-        int x = toupper((unsigned char)(*a == '\\' ? '/' : *a)), y = toupper((unsigned char)(*b == '\\' ? '/' : *b));
-
-        if (x != y || x == 0) {
-            return x - y;
-        }
-    }
-}
-
-/* ---- Replaced archive members ------------------------------------------------------------------ */
-static void put_le32(unsigned char *p, uint32_t v) {
-    p[0] = (unsigned char)v;
-    p[1] = (unsigned char)(v >> 8);
-    p[2] = (unsigned char)(v >> 16);
-    p[3] = (unsigned char)(v >> 24);
-}
-
-/* Points a read copy of KF4.DAT's table (or a part of it) at the replacements: each replaced row's size and
-   offset. The rows are 64 bytes on 64-byte boundaries, so a row never straddles two sectors. */
-static void patch_archive_table(uint32_t lsn, uint32_t sectors, unsigned char *buffer) {
-    int i;
-
-    if (archive_lsn == 0 || lsn >= archive_lsn + 0x20000 / DISC_SECTOR_SIZE || lsn + sectors <= archive_lsn) {
-        return;
-    }
-    for (i = 0; i < replacement_count; i++) {
-        const Replacement *r = &replacements[i];
-        uint32_t row = 0x40 + r->entry * 0x40;
-        uint32_t sector = archive_lsn + row / DISC_SECTOR_SIZE;
-        unsigned char *p;
-
-        if (sector < lsn || sector >= lsn + sectors) {
-            continue;
-        }
-        p = buffer + (size_t)(sector - lsn) * DISC_SECTOR_SIZE + row % DISC_SECTOR_SIZE;
-        put_le32(p + 0x34, r->size);
-        put_le32(p + 0x38, (r->size + DISC_SECTOR_SIZE - 1) & ~(DISC_SECTOR_SIZE - 1));
-        put_le32(p + 0x3C, (r->lsn - archive_lsn) * DISC_SECTOR_SIZE);
-    }
-}
-
-int port_disc_replace_member(const char *name, const void *data, uint32_t size) {
-    unsigned char *toc;
-    uint32_t count, entry, sectors, i;
-    Replacement *r = NULL;
-    int k;
-
-    if (archive_lsn == 0 || size == 0) {
-        return 0;
-    }
-    toc = malloc(0x20000);
-    if (toc == NULL || !disc_read_sectors(archive_lsn, 0x20000 / DISC_SECTOR_SIZE, toc).ok) {
-        free(toc);
-        return 0;
-    }
-    count = le32(toc + 4);
-    for (entry = 0; entry < count && 0x40 + (entry + 1) * 0x40 <= 0x20000; entry++) {
-        char listed[0x35];
-
-        memcpy(listed, toc + 0x40 + entry * 0x40, 0x34);
-        listed[0x34] = 0;
-        for (i = 0; listed[i] && name[i] && toupper((unsigned char)listed[i]) ==
-                                            toupper((unsigned char)(name[i] == '\\' ? '/' : name[i])); i++) {
-        }
-        if (listed[i] == 0 && name[i] == 0) {
-            break;
-        }
-    }
-    free(toc);
-    if (entry >= count || 0x40 + (entry + 1) * 0x40 > 0x20000) {
-        return 0;
-    }
-    if (virtual_end == 0) {
-        virtual_end = disc_sectors + 16;
-    }
-    if (size == 0 || size > 0xFFFFFFFFu - DISC_SECTOR_SIZE) {
-        return 0; /* ((size + 2047) would wrap) */
-    }
-    sectors = (size + DISC_SECTOR_SIZE - 1) / DISC_SECTOR_SIZE;
-    /* the game reaches a member by its byte offset from KF4.DAT's start, a 32-bit number */
-    if ((uint64_t)(virtual_end + sectors - archive_lsn) * DISC_SECTOR_SIZE > 0xFFFFFFFFu) {
-        return 0;
-    }
-    for (k = 0; k < replacement_count; k++) {
-        if (replacements[k].entry == entry) {
-            r = &replacements[k];
-            free(r->data);
-            break;
-        }
-    }
-    if (r == NULL) {
-        Replacement *grown = realloc(replacements, (size_t)(replacement_count + 1) * sizeof(Replacement));
-
-        if (grown == NULL) {
-            PORT_FATAL("out of memory");
-        }
-        replacements = grown;
-        r = &replacements[replacement_count++];
-    }
-    r->entry = entry;
-    r->size = size;
-    r->lsn = virtual_end;
-    r->data = calloc(sectors, DISC_SECTOR_SIZE);
-    if (r->data == NULL) {
-        PORT_FATAL("out of memory");
-    }
-    memcpy(r->data, data, size);
-    virtual_end += sectors + 1;
-    /* the member's listing too, for port_disc_find_member and the log */
-    for (k = 0; k < file_count; k++) {
-        const char *listed = files[k].is_member ? strchr(files[k].path, ':') : NULL;
-
-        if (listed != NULL && strcasecmp_port(listed + 1, name) == 0) {
-            files[k].lsn = r->lsn;
-            files[k].size = size;
-        }
-    }
-    qsort(files, (size_t)file_count, sizeof(DiscFile), compare_lsn);
-    return 1;
 }

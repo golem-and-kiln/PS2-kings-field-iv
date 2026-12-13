@@ -37,8 +37,6 @@ typedef uint32_t EEWord;
 #define EE_RAM_AT(T, ee_address) ((T)(ee_ram + (uint32_t)(ee_address)))
 
 void *ee_static_ptr_of(EEWord word);
-/* The same, NULL for an address the PC never handed out (one from outside, as a mod's) */
-void *ee_static_ptr_try(EEWord word);
 static inline void *ee_ptr_of(EEWord word) {
     if (word == 0) {
         return (void *)0;
@@ -116,29 +114,13 @@ void port_fatal(const char *file, int line, const char *fmt, ...) __attribute__(
    Each is off by default (but port_whole_frame(), below), and the game code does exactly what it did
    on the PS2 while it is off.
 
-   port_widescreen(): 1 while the opt-in wide picture is on (16:9, 21:9, ... or the window's shape: --widescreen, or
-   the player menu's Display tab; port/platform/gs.c). The game's patches then widen the 3D projection, and tell the GS front
+   port_widescreen(): 1 while the opt-in 16:9 picture is on (--widescreen, or the overlay's Display
+   page; port/platform/gs.c). The game's patches then widen the 3D projection, and tell the GS front
    end which of the 2D they draw by PATH2 is the HUD and which is centred 2D, with an A+D write to
    PORT_GS_REG_WIDESCREEN, a GS register address the GS does not have (the GS ignores it; with the
    switch off it is never sent). The GS front end squeezes that 2D horizontally to keep its 4:3 shape;
    everything drawn by PATH3 (the menus, the title) is 2D and squeezed without being told. */
 int port_widescreen(void);
-/* 1 while the HUD of the top left is drawn at the 16:9 picture's left edge (the widescreen picture on, its HUD not
-   centred: PORT_WIDESCREEN_HUD_LEFT below), so the top middle of the picture is clear of it. port/platform/gs.c. */
-int port_widescreen_hud_at_edge(void);
-/* With widescreen on, the width of the picture's 4:3 middle as a fraction of the picture's (3/4 at 16:9; 1 while
-   off): the game's projection across is scaled by it to widen the view to the picture's shape. port/platform/gs.c. */
-float port_widescreen_squeeze(void);
-/* The HUD's area (port_options.widescreen_hud) as a fraction of the picture's width, centred: 1 for the picture's
-   edges and while widescreen is off. The overlay's HUD (the minimap, the frame-rate counter) lays out in it as the
-   game's does. port/platform/gs.c. */
-float port_hud_fraction(void);
-/* Whether the sharper font is asked (--font sharp, the player menu's Font; port_options.font): the menus' one-letter
-   words (a colon, a slash) are then drawn a letter wide, not stretched (the MenuDraw_Word patch). port/platform/gs.c. */
-int port_sharp_font(void);
-/* --fov: the scale the game's projection is multiplied by for the chosen horizontal field (1 at the
-   game's own 64 degrees at 4:3; less than 1 widens, more zooms in). game/fov.c. */
-float port_fov_scale(void);
 #define PORT_GS_REG_WIDESCREEN 0x7E
 #define PORT_WIDESCREEN_3D 0      /* what follows is the 3D world: drawn as it comes (the default) */
 #define PORT_WIDESCREEN_2D 1      /* 2D at 4:3, squeezed into the middle of the 16:9 picture */
@@ -155,20 +137,8 @@ float port_fov_scale(void);
    picture with the last picture's other, a comb every other vblank. */
 int port_whole_frame(void);
 
-/* port_whole_fields(): 1 while the screens the game draws as fields (the menus, the title, the logos) are drawn
-   whole: port_whole_frame(), and not the Interlaced Menus setting (port_options.interlaced_menus), which shows them a
-   field at a time as a TV does, for a CRT. port/platform/field_frames.c; the PC renderers draw them at twice the scale
-   down (pcr.cpp's drawing_scale). */
-int port_whole_fields(void);
-
-/* port_field_screen_begins(): (the game's thread, after sceGsSyncPath) what the game draws from here on is a screen
-   drawn as fields, though the display shows field mode only from the game's next display settings: the PC renderer
-   draws it at the field screens' scale from now (pcr_field_screen_begins). The menu's backdrop
-   (Menu_CopyFrameToTexture), the last frame of play squeezed into a field, keeps the frame's detail. */
-void port_field_screen_begins(void);
-
 /* port_flicker_filter(): 1 while the game draws its flicker filter (port_options.flicker_filter; off by
-   default, on with --flicker-filter, --ps2-scanout or the player menu's Graphics tab). Every frame of play
+   default, on with --flicker-filter, --ps2-scanout or the overlay's Display page). Every frame of play
    Game_BlendScreenOffsetDown blends the picture over itself one row lower at half strength, so that a
    line one row thin is in both fields of an interlaced TV and does not flicker between them. A PC
    screen shows every row at once: there it is a blur up and down at 1x, and at a larger
@@ -186,48 +156,8 @@ int port_flicker_filter(void);
    --native-scale. On, the sprite ends on the target's edge (MapScroll_UpdateDraw,
    GsDraw_DrawScrollingTexture): the same pixels covered, its texels a whole one apart. */
 int port_seamless_scroll(void);
-
-/* port_door_speed(): how many steps a door's opening or closing animation takes each game frame, 1 (the
-   PS2's) to 8 (settings.json's mods.door_speed, the player menu's Gameplay tab, or --door-speed; 1 by default). The
-   patched MapObject_UpdateOpeningDoor and MapObject_UpdateClosingDoor step a door this many times. */
-int port_door_speed(void);
-/* port_auto_loot_gold(): 1 while the gold an enemy drops when the player kills it goes into his purse at once,
-   with the pickup's own notice, rather than a pile to press the action button for (settings.json's
-   mods.auto_loot_gold, the player menu's Gameplay tab; off by default). */
-int port_auto_loot_gold(void);
-/* port_equipped_mark(): 1 while the lists of what the player owns in the shops (selling) and at the smith (repair,
-   upgrade, receive) show " (E)" after what he has equipped (settings.json's mods.equipped_mark, the player menu's
-   Gameplay tab; off by default). Read by the patched ui/trade.c. */
-int port_equipped_mark(void);
-/* port_item_categories(): 1 while the menu's Item line opens a list of categories first, then the chosen one's items
-   (settings.json's mods.item_categories, the player menu's Interface tab; off by default). Read by the patched
-   ui/menu_screens.c. */
-int port_item_categories(void);
-/* port_detailed_notices(): 1 while notices say what changed ("Magic Learned: Fire Ball", "Level UP: 51",
-   "Weapon Level UP: Moonlight Sword Lv 2"...) (settings.json's mods.detailed_notices, the player menu's Gameplay tab;
-   off by default). Read by the patched ui/message.c. */
-int port_detailed_notices(void);
-/* port_instant_smith(): 1 while the smith's restoring and upgrading are done at once: the item is not left with him
-   (nor taken off), so there is nothing to come back for, and he asks gold in place of the wait (settings.json's
-   mods.instant_smith, the Gameplay page; off by default). Items left with him before keep their wait. */
-int port_instant_smith(void);
-/* port_smith_jobs(): 1 while the smith's Receive lists every item left with him: Receive is open while he holds any, the
-   ones still being worked on are greyed with the time left and can't be taken (settings.json's mods.smith_jobs, the
-   Gameplay page; off by default: retail lists only finished items and refuses Receive with none). */
-int port_smith_jobs(void);
-/* port_attack_tracking_scale(): how many times faster an enemy's attack turns at the player before it strikes, 1 (the
-   PS2's) to 4. The setting (settings.json's mods.attack_tracking, the Gameplay page's Difficulty) is a multiplier, or
-   Auto (the default): PORT_ATTACK_TRACKING_MOUSE while the mouse is turning the view (port_mouse_turning), else the
-   Stick Turn Speed's multiplier (port_twin_stick_view_scale: 1 unless twin-stick play has it faster). Read by
-   game/attack_tracking.c (game/attack_tracking.h). */
-float port_attack_tracking_scale(void);
-#define PORT_ATTACK_TRACKING_AUTO 0    /* port_options.attack_tracking: Auto; otherwise the multiplier in hundredths */
-#define PORT_ATTACK_TRACKING_MOUSE 3.0f /* Auto's multiplier while the mouse turns the view */
-
 #define PORT_WIDESCREEN_HUD_LEFT 2 /* the HUD of the top left: at the 16:9 picture's left edge, or centred
                                       as PORT_WIDESCREEN_2D, by the player's choice */
-#define PORT_WIDESCREEN_HUD_RIGHT 3 /* 2D laid out against the 4:3 frame's right edge (the hands mod's cross in a
-                                       right corner): at the 16:9 picture's right edge, or centred, as above */
 
 /* port_frame_interp(): 1 while the opt-in higher frame rates are on (--frame-rate 60 to 240;
    port/platform/frame_interp.c). The patched GameLoop_DrawFrame then marks, in its packet chain, where
@@ -255,7 +185,7 @@ int port_frame_interp(void);
 #define PORT_FRAME_INTERP_SHIFT_Z 25
 
 /* port_draw_distance(): how many times further than the PS2 the game's fog lies: 1 (the PS2's, the
-   default) unless --draw-distance or the player menu's Graphics tab says 1.5, 2, 4 or max
+   default) unless --draw-distance or the overlay's Display page says 1.5, 2, 4 or max
    (PORT_DRAW_DISTANCE_MAX_FOG: no distance fog within the far plane). The game draws every map record
    the visibility table of the player's record lists, with no distance cut, so what ends the view is the
    fog (game/draw_distance.c). port_draw_distance_far(): the far plane's factor (GameLoop_SetCameraMatrices'
@@ -269,7 +199,7 @@ int port_draw_distance_sky(void);
 #define PORT_DRAW_DISTANCE_MAX_FOG 1024.0f
 
 /* port_native_draw(kind): 1 while that kind of draw goes to the renderer core (docs/port/NATIVE_DRAW.md):
-   --native-draw on or a list of kinds, or settings.json's display.native_draw
+   --native-draw on or a list of kinds, the overlay's Developer page, or settings.json's display.native_draw
    (PORT_ND_ACCEPTED); off by default. The patched draw
    code then queues, where it would have queued a model part's packets, a GS register write to
    PORT_GS_REG_NATIVE_DRAW (another address the GS does not have) naming a draw in the core's side
@@ -319,27 +249,23 @@ int port_native_draw(int kind);
 #define PORT_WAVE_UVS_PS2 3
 int port_native_wave_uvs(void);
 /* port_native_sky(): how the sky is drawn when it is drawn natively (--native-draw sky; --sky, settings.json
-   display.native_sky, the player menu's Graphics tab, live; P3-2 of docs/port/NATIVE_DRAW_TASKS.md, NATIVE_DRAW.md A1).
-   PORT_SKY_MODERN (the command line's default, `modern`; settings.json's is `ps2`): where the sky is the frame's first draw, the dome centred on the
+   display.native_sky, the overlay's Developer page, live; P3-2 of docs/port/NATIVE_DRAW_TASKS.md, NATIVE_DRAW.md A1).
+   PORT_SKY_MODERN (the default, `modern`): where the sky is the frame's first draw, the dome centred on the
      eye and at the far plane (Z 0: it hides nothing drawn after it), its fog and colour the game's; where
      other records are drawn before it (maps 000 and 004), the PS2's (game/native_draw/nd_sky.c).
-   PORT_SKY_PS2 (`ps2`, what players get unless they choose): as the PS2 draws it, at the feet with its real Z (what lies beyond the dome is
+   PORT_SKY_PS2 (`ps2`): as the PS2 draws it, at the feet with its real Z (what lies beyond the dome is
      hidden by it). The PS2 path's sky (--native-draw without sky) is always this. */
 #define PORT_SKY_PS2 0
 #define PORT_SKY_MODERN 1
 int port_native_sky(void);
 /* port_reflection_clip(): 1 while the mirror image is cut at its water (--reflection-clip, settings.json
-   display.reflection_clip, the player menu's Graphics tab, live; on by default). The game draws the water's reflection
+   display.reflection_clip, the overlay's Display page, live; on by default). The game draws the water's reflection
    (maps 008, 009, 014) and map 041's mirror by mirroring the whole scene about the water line and cuts nothing off,
    so what is under the water, a zombie's feet in a pond, shows in the reflection above it, behind its legs.
    paraLLEl-GS shows it too. On, the native draws of the mirror camera are cut at the water's plane on the GPU
    (vu1_mirror_plane, port/render/vu1_record.hpp); the PS2 path's draws (VU1's packets, the CPU's near cut) are
    not. Off: the PS2's picture. */
 int port_reflection_clip(void);
-/* port_arachnophobia(): 1 while Arachnophobia mode is on (--arachnophobia on|off, settings.json display.arachnophobia,
-   the player menu's Graphics tab, live; off by default): each spider is drawn as a picture of a puppy, and its own
-   sounds and effects are left out (game/arachnophobia.h). */
-int port_arachnophobia(void);
 int port_test_dma_wait(void);
 
 /* ---- Opt-in mods the game code reads ---------------------------------------------------------
@@ -351,20 +277,22 @@ int port_test_dma_wait(void);
    the amulet slot holds. */
 int port_myus_necklace(void);
 
-/* port_no_hit_jolt(): 1 while the steady view mod is on (--no-hit-jolt, or the player menu's Gameplay tab). A hard
+/* port_no_hit_jolt(): 1 while the steady view mod is on (--no-hit-jolt, or the overlay's Mods page). A hard
    hit then no longer throws the view down (Player_TiltViewFromHit starts no tilt); the hit still flashes,
    rumbles and knocks back. */
 int port_no_hit_jolt(void);
 
-/* port_run_speed(): player movement/run speed multiplier (1.25f by default, 0.5f to 4.0f from the slider on
+/* port_run_speed(): player movement/run speed multiplier (1.0f by default, 0.5f to 4.0f from the slider on
    the Gameplay/Controls page, in-game Options, or --run-speed). */
 float port_run_speed(void);
 void port_set_run_speed(float speed);
 
-/* port_fov() / port_set_fov(): 16:9 horizontal field of view in degrees mapped cleanly onto port_options.fov /
-   port_settings.fov (4:3 horizontal degrees, default 84 = ~100 deg at 16:9). */
+/* port_fov(): 16:9 horizontal field of view in degrees (70.0f to 120.0f; 100.0f is the port default,
+   80.0f is the PS2's 512.0f focal length). port_fov_scrz() gives the focal length for
+   sceVu0ViewScreenMatrix. */
 float port_fov(void);
-void port_set_fov(float degrees_16_9);
+void port_set_fov(float degrees);
+float port_fov_scrz(void);
 
 /* port_debug_f8(): 1 when the in-game "Enable Debug F8" option is on (off by default, saved in
    settings.json under overlay.debug_f8; toggles the dedicated F8 Debug overlay). */
@@ -389,9 +317,10 @@ int port_durability_percent(int level);
    or -1 if frame interpolation camera is unavailable (caller should use CPU fallback). */
 int port_interp_project_world(const float world_pt[3], float *out_gs_x, float *out_gs_y);
 
-/* Running on the keyboard's Run key is read through port_controls_run_held() (port/include/port/controls.h). */
+/* The separate run key (--separate-run, or the Mods page) is read through port_controls_run_held()
+   (port/include/port/controls.h). */
 
-/* port_invincible(): 1 while the debug option is on (--invincible, or the player menu's Cheats tab; never
+/* port_invincible(): 1 while the debug option is on (--invincible, or the overlay's Developer page; never
    saved). The player then loses no HP: hits still land, flash and knock back, but take nothing
    (Player_LoseHp), and falls, deadly ground and scripted kills or damage do not kill. For testing
    areas a new character could not survive; it is not a mod. */

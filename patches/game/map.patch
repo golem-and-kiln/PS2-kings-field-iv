@@ -1073,23 +1073,21 @@ index 0e9e92d0f43fcb9f44ea24a40de00347538d419b..805a79942f153a9b7aea957c10de5359
 +LAYOUT_OFFSET(MapDrawState, screen_tint_amount, 0x2A90);
 +_Static_assert(offsetof(MapDrawStateMirror, mirror_height) == offsetof(MapDrawState, draw_flags), "MapDrawStateMirror is not MapDrawState");
 diff --git a/src/game/map/map_init.c b/src/game/map/map_init.c
-index b6d9f0e111e1c029c9fd11e439004f80a0b651ca..de1d14e65fcd0ea498126b18cb8a59c9c3ea8687 100644
+index b6d9f0e111e1c029c9fd11e439004f80a0b651ca..6bef5851f0c44cf64f91a003a5d2a5b3c544fa5c 100644
 --- a/src/game/map/map_init.c
 +++ b/src/game/map/map_init.c
-@@ -8,9 +8,11 @@
+@@ -8,9 +8,9 @@
  #include "sound/sound.h"
  #include "core/memory.h"
  #include "gfx/screen.h"
 +#include "port/mod_combat_overhaul.h"
-+
-+double ReleaseText_ShownWeightPerKilogram(void); /* PC: game/release_text.c */
  
  int File_GetSize(int);
 -int sprintf(char *, char *, ...);
  void Map_ParseFile(int);
  void Map_BuildModels(int);
  int Sound_LoadMapBank(MapSlot *);
-@@ -20,8 +22,9 @@ void MapItem_InitMap(int);
+@@ -20,8 +20,9 @@ void MapItem_InitMap(int);
  void Entity_AddGroupToWaiting(int);
  void MapItem_RollFixedItems(int);
  void MapSetup_RunForMap(int);
@@ -1100,14 +1098,7 @@ index b6d9f0e111e1c029c9fd11e439004f80a0b651ca..de1d14e65fcd0ea498126b18cb8a59c9
  int Script_Start(int, int);
  extern char map_object_defs[];
  extern GameDefinition item_name_defs[380];
-@@ -81,17 +84,19 @@ void Map_LoadParamFiles(void) {
-     definition = item_name_defs;
-     for (i = 379; i >= 0; i--) {
-         if (definition->weight_tenths_of_kilogram != 0) {
--            definition->weight_tenths_of_pound = (f32)definition->weight_tenths_of_kilogram * 2.2046; /* kilograms to pounds; the double is D_0043E568 */
-+            definition->weight_tenths_of_pound = (f32)definition->weight_tenths_of_kilogram * ReleaseText_ShownWeightPerKilogram(); /* kilograms to pounds; the double is D_0043E568 (PC: kilograms kept in the Japanese release) */
-         } else {
-             definition->weight_tenths_of_pound = 0;
+@@ -87,11 +88,13 @@ void Map_LoadParamFiles(void) {
          }
          definition++;
      }
@@ -1122,7 +1113,7 @@ index b6d9f0e111e1c029c9fd11e439004f80a0b651ca..de1d14e65fcd0ea498126b18cb8a59c9
      game_status.movement_input_enabled = 1;
      game_status.player_control = 1;
      game_status.unk01 = 1;
-@@ -130,7 +135,7 @@ void Map_LoadAtOnce(int map) {
+@@ -130,7 +133,7 @@ void Map_LoadAtOnce(int map) {
      int size;
      MapFogColor *fog;
  
@@ -1131,7 +1122,7 @@ index b6d9f0e111e1c029c9fd11e439004f80a0b651ca..de1d14e65fcd0ea498126b18cb8a59c9
      memory->file_read_cursor = memory->file_base = map_file_area;
      memory->work_cursor = memory->work_base = map_work_area;
      Memory_ClearWords(memory->file_base, (u32)map_file_area_size / 4);
-@@ -154,6 +159,7 @@ void Map_LoadAtOnce(int map) {
+@@ -154,6 +157,7 @@ void Map_LoadAtOnce(int map) {
      map_slots[0].loaded = 1;
      current_map_slot = 0;
      map_draw_state.current_fog_block = *slot->fog_blocks;

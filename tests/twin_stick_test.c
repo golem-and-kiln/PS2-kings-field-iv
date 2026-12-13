@@ -178,40 +178,8 @@ static void test_turn_and_look(void) {
     check("look masked: the game's", speeds.look == after.look);
 }
 
-/* Issue #203: a ladder lets go of the player at a step, or a turn without forward or back */
-static void test_ladder(void) {
-    PadSticks s;
-    unsigned short held;
-
-    s = left_at(0.3, -0.9);
-    held = twin_stick_ladder_held(twin_stick_held(0, 0, s, defaults), 0, s, defaults);
-    check("ladder: up, a little right, climbs without stepping", held == PAD_UP);
-
-    s = left_at(-0.2, 0.9);
-    held = twin_stick_ladder_held(twin_stick_held(0, 0, s, defaults), 0, s, defaults);
-    check("ladder: down, a little left, climbs down", held == PAD_DOWN);
-
-    s = left_at(0.9, -0.3);
-    held = twin_stick_ladder_held(twin_stick_held(0, 0, s, defaults), 0, s, defaults);
-    check("ladder: mostly right steps off", held == PAD_R1);
-
-    s = right_at(0.8, -0.2);
-    held = twin_stick_ladder_held(twin_stick_held(0, 0, s, defaults), 0, s, defaults);
-    check("ladder: the right stick turns nothing, looks still", held == PAD_L2);
-
-    s = right_at(0.8, 0.0);
-    held = twin_stick_ladder_held(twin_stick_held(PAD_RIGHT | PAD_R1, PAD_RIGHT | PAD_R1, s, defaults),
-                                  PAD_RIGHT | PAD_R1, s, defaults);
-    check("ladder: the pad's own turn and step kept", held == (PAD_RIGHT | PAD_R1));
-
-    held = twin_stick_ladder_held(twin_stick_held(PAD_UP, PAD_UP, centred, defaults), PAD_UP, centred, defaults);
-    check("ladder: a key's climb kept", held == PAD_UP);
-}
-
 static void test_setting(void) {
-    check("off by default (the PS2's)", !port_twin_stick_on());
-    port_twin_stick_set(1);
-    check("on when set", port_twin_stick_on());
+    check("on by default", port_twin_stick_on());
     port_options.input = "script.pad";
     check("off while a pad script plays", !port_twin_stick_on());
     port_options.input = NULL;
@@ -220,61 +188,10 @@ static void test_setting(void) {
     port_twin_stick_set(1);
 }
 
-/* Stick Turn Speed: the right stick's top turn and look times the setting; the d-pad's and the walk stay the game's */
-static void test_view_speed(void) {
-    PlayerSpeeds speeds;
-    PlayerSpeeds after = {0.0f, 0.0f, 0.005f, 0.005f};
-
-    check("view speed: the game's by default", port_twin_stick_view_speed() == 100);
-    port_twin_stick_set_view_speed(200);
-    speeds = twin_stick_speeds(after, right_at(1.0, 0.0), limits, defaults, PAD_RIGHT);
-    check("view speed 2x: full right turns at twice the top", near(speeds.turn, 2.0 * limits.top_turn, 1e-6));
-    speeds = twin_stick_speeds(after, right_at(0.0, -1.0), limits, defaults, PAD_L2);
-    check("view speed 2x: full up looks at twice the top", near(speeds.look, 2.0 * limits.top_look, 1e-6));
-    speeds = twin_stick_speeds(after, centred, limits, defaults, PAD_LEFT);
-    speeds = twin_stick_speeds(after, centred, limits, defaults, PAD_LEFT);
-    check("view speed 2x: a d-pad turn is the game's", speeds.turn == after.turn);
-    speeds = twin_stick_speeds(still, left_at(0.0, -1.0), limits, defaults, PAD_UP);
-    check("view speed 2x: walking unchanged", near(speeds.walk, limits.top_speed, 1e-4));
-
-    port_twin_stick_set(1);
-    check("view scale 2x while twin-stick is on", near(port_twin_stick_view_scale(), 2.0, 1e-6));
-    port_twin_stick_set(0);
-    check("view scale 1 while twin-stick is off", port_twin_stick_view_scale() == 1.0f);
-
-    port_twin_stick_set_view_speed(1000);
-    check("view speed clamped to 3x", port_twin_stick_view_speed() == PORT_TWIN_STICK_VIEW_SPEED_MAX);
-    port_twin_stick_set_view_speed(10);
-    check("view speed clamped to 1x", port_twin_stick_view_speed() == PORT_TWIN_STICK_VIEW_SPEED_MIN);
-}
-
-/* Invert Right Stick X / Y: the byte mirrored about the PS2's middle */
-static void test_inverted(void) {
-    int byte;
-    int twice_ok = 1;
-    PadSticks up = right_at(0.0, -1.0);
-    unsigned short held;
-
-    check("the middle stays the middle", stick_byte_inverted(0x80) == 0x80);
-    check("full up becomes full down", stick_byte_inverted(0x00) == 0xFF);
-    check("full down becomes nearly full up", stick_byte_inverted(0xFF) == 0x01);
-    for (byte = 1; byte <= 255; byte++) {
-        twice_ok &= stick_byte_inverted(stick_byte_inverted((unsigned char)byte)) == byte;
-    }
-    check("inverted twice is the same byte (1 to 255)", twice_ok);
-
-    up.right_y = stick_byte_inverted(up.right_y);
-    held = twin_stick_held(0, 0, up, defaults);
-    check("right stick up, inverted: look down (look_up_button, R2)", held == PAD_R2);
-}
-
 int main(void) {
     test_held();
-    test_inverted();
     test_walk();
     test_turn_and_look();
-    test_ladder();
-    test_view_speed();
     test_setting();
     printf("%d of %d checks passed\n", checked - failed, checked);
     return failed != 0;

@@ -1,7 +1,7 @@
 // The PC renderer's GPU time by kind of work (docs/port/PC_RENDERER.md, handoff item 1): a timestamp wherever the kind
 // of work recorded into a command buffer changes, each interval added to the kind being recorded in it. On with
 // KF4_GSN_GPU_TIME=1 (the switch tools/pace_test.py sets: its "GPU ms a picture") and while
-// the frame profiler records (Shift+P, port/include/port/zones.h: the GPU's lanes); off, nothing is written.
+// the overlay's profiler is open (Shift+P: PROFILE_GPU); off, nothing is written.
 //
 // Intervals never span two command buffers, so the time between submits (the GPU idle) is not counted.
 //
@@ -37,16 +37,8 @@ enum class GpuWork : uint8_t {
     upload,       // uploads written into surfaces
     copy,         // local copies between surfaces, read-backs
     picture,      // the picture: the scanout, its copy into the ring, read back
-    present,      // (no longer used: scale_across, scale_down and sharpen)
+    present,      // the picture scaled to the window and sharpened (pcr.cpp's PresentScaler)
     planes,       // the native draws' planes worked out (exact Z: pcr_plane_pass.h)
-    // The final pass's parts (once all "picture" or "present"; docs/plans/scene-final-pass-results.md)
-    picture_layers, // the frame's kept layers drawn over the picture (the scene renderer's slice 2)
-    antialias,      // the picture's anti-aliasing (pcr_antialias.h)
-    scale_across,   // PresentScaler's pass across (or its one pass)
-    scale_down,     // its pass down
-    sharpen,        // its sharpening
-    slot_copy,      // the picture copied whole into the scanout ring's slot (not scaled)
-    final_in_one,   // the final pass in one: FXAA, scaling and sharpening (PresentScaler::fused)
     count,
 };
 
@@ -65,8 +57,6 @@ struct ShaderState {
     uint8_t depth;        // 0: no Z test; else ZTST (1 always, 2 greater or equal, 3 greater)
     bool depth_write;
     uint8_t passes;       // the alpha test's passes (1 or 2)
-    uint8_t first_draw;   // (the scene renderer's) 0: a draw; 1: DATE's shadows' numbers into the first-draw image;
-                          // 2: the darkening by it; 3: a clear in a pass (vkCmdClearAttachments)
 };
 // The state in 32 bits (never 0), and back as text for the profiler's row
 uint32_t shader_state_key(const ShaderState &state);
@@ -85,15 +75,12 @@ public:
     // The same for a draw of shader state key (shader_state_key): with the profiler's detail on, a change of state
     // begins an interval of its own
     void begin_draw(Vulkan::CommandBuffer &cmd, GpuWork work, uint32_t state_key);
-    // (developers', KF4_GPU_DRAWS) The GS draws what is recorded from here on is for, as kf4-gsreplay numbers them
-    // (Canvas::gpu_draw): written with each interval
-    void set_draws(uint32_t first, uint32_t last);
     // cmd about to be submitted: its open interval closed (no-op if cmd has none). Every submit is preceded by it.
     void end(Vulkan::CommandBuffer &cmd);
 
     // A picture made: the count the time a picture is divided by
     void picture();
-    // The intervals whose timestamps are in, added to their kinds (and to the frame profiler's GPU lane): each vblank
+    // The intervals whose timestamps are in, added to their kinds (and to the profiler's PROFILE_GPU): each vblank
     void collect();
 
     // (both threads idle) other's time and pictures added to this one's, other left empty: the pump's into kf4-pc's

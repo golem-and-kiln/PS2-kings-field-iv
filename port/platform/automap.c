@@ -11,7 +11,6 @@
 #endif
 
 #include "cJSON.h"
-#include "port/file_replace.h"
 #include "port/automap.h"
 #include "port/platform.h"
 #include "port/settings.h"
@@ -179,7 +178,11 @@ static int write_state(const char *name) {
     }
     free(data);
     if (ok) {
-        ok = port_replace_file(temp, path);
+#ifdef _WIN32
+        ok = MoveFileExA(temp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+        ok = rename(temp, path) == 0;
+#endif
     }
     if (!ok) {
         remove(temp);
@@ -255,23 +258,28 @@ void port_automap_start(void) {
     }
 }
 
-/* the game's save `number` (1 to 3: port/include/port/save_files.h): automap/save<number>.bin */
-void port_automap_save_file(int number, int writing) {
+/* /BASLUS-20318S/BASLUS-20318G05: the game's save file 05 */
+void port_automap_card_file(const char *name, int writing) {
+    const char *g;
     char file[64];
 
-    if (!port_automap.enabled) {
+    if (!port_automap.enabled || name == NULL || (g = strstr(name, "BASLUS-20318G")) == NULL) {
         return;
     }
-    snprintf(file, sizeof(file), "save%d.bin", number);
+    g += strlen("BASLUS-20318G");
+    if (g[0] < '0' || g[0] > '9' || g[1] < '0' || g[1] > '9' || g[2] != 0) {
+        return;
+    }
+    snprintf(file, sizeof(file), "card_%c%c.bin", g[0], g[1]);
     if (writing) {
         if (write_state(file)) {
-            port_event("automap: the explored maps kept with save %d", number);
+            port_event("automap: the explored maps kept with memory card save %c%c", g[0], g[1]);
         }
         port_automap_save_live(1);
     } else {
         loaded_since_title = 1;
         if (read_state(file)) {
-            port_event("automap: the explored maps of save %d brought back", number);
+            port_event("automap: the explored maps of memory card save %c%c brought back", g[0], g[1]);
             port_automap_mark_dirty();
         }
     }
@@ -299,16 +307,6 @@ void port_automap_quick_saved(const char *path) {
     port_automap_save_live(1);
 }
 
-/* the file kept with a quick save that is gone (whether or not the mod is on now: it may have been then) */
-void port_automap_quick_removed(const char *path) {
-    char dir[1024], name[300], file[1400];
-
-    quick_name(path, name, sizeof(name));
-    folder(dir, sizeof(dir));
-    snprintf(file, sizeof(file), "%s/%s", dir, name);
-    remove(file); /* (none is fine: the mod was off) */
-}
-
 void port_automap_quick_loading(const char *path) {
     char file[300];
 
@@ -321,12 +319,6 @@ void port_automap_quick_loading(const char *path) {
         port_event("automap: the explored maps of %s brought back", file);
         port_automap_mark_dirty();
     }
-}
-
-void port_automap_state_loaded(void) {
-    at_title = 0;
-    loaded_since_title = 1;
-    port_automap_mark_dirty();
 }
 
 /* (game/automap.c) the title was reached: is the next game a new one? */

@@ -23,7 +23,6 @@ extern "C" {
 #include "port/platform.h"
 #include "port/present_vk.h"
 #include "port/quick_slots.h"
-#include "port/widescreen.h"
 }
 
 namespace {
@@ -360,9 +359,10 @@ bool menu_up() {
 }
 
 void slot_key_label(int slot, char *out, size_t size) {
+    int layout = port_controls_layout();
     int action = ACTION_QUICK_SLOT_1 + slot;
     for (int s = 0; s < BINDING_SLOTS; s++) {
-        int b = port_controls_binding(action, s);
+        int b = port_controls_binding(layout, action, s);
         if (b != BINDING_NONE) {
             port_controls_binding_label(b, out, size);
             return;
@@ -563,8 +563,7 @@ void draw_hud(ImDrawList *dl, float px, float py, float pw, float ph) {
         return;
 
     float s = ph / 448.0f;
-    float hud_frac = port_widescreen() ? (float)port_shape_hud_fraction(port_picture_shape(), port_options.widescreen_hud) : 1.0f;
-    float x0 = px + pw * (1.0f - hud_frac) * 0.5f;
+    float x0 = px + (port_widescreen() && port_options.widescreen_hud_centred ? pw * 0.125f : 0.0f);
     float base_x = std::floor(x0 + 16.0f * s);
     float bottom_y = std::floor(py + ph - 12.0f * s);
 

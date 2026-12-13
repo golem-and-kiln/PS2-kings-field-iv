@@ -65,10 +65,6 @@ layout(set = 0, binding = 2, std430) readonly buffer Moves {
 #define PCR_K_CORNER 3u
 #define PCR_K_SPRITE 4u
 #define PCR_K_FST 8u
-// (the scene renderer's: a triangle crossing the Z buffer's range, cut for the frame) a piece of it, drawn in the frame
-// only; the whole triangle of its kicks, drawn in its pictures between only
-#define PCR_K_FRAME_ONLY 16u
-#define PCR_K_PICTURE_ONLY 32u
 
 // a moved kick's place less its XYOFFSET, in the surface (the frame's place in it added)
 vec2 place_of(KickNow r, uint k) {
@@ -147,18 +143,14 @@ GsCorner gs_corner(vec2 pos, uint z, float zfrac) {
 }
 
 // Another corner of this vertex's triangle (j: 0 or 1), as main() makes its own: in a picture between of the kicks
-// it names, else the frame's. A triangle's other corner names a kick only where the canvas linked its corners
-// (pcr_canvas.cpp's link_corners); the scene renderer's GS triangles keep no_kick there (their planes none, the frame's
-// and the pictures' alike), so a kick past the picture's is the frame's corner, never read: kicks[] at no_kick's 16
-// words is gigabytes past the buffer, and NVIDIA's GPUs lost the device on that read (Depth High with the weapon's
-// trail in a picture between, issue #331; AMD's bounds-checked loads gave zeros)
+// it names, else the frame's
 GsCorner other_corner(uint j, bool moved, bool fst) {
     uint k = a_other_kick[j];
     if (moved && (a_kicks.w & PCR_K_SPRITE) != 0u) {
         Corner c = sprite_corner(a_kicks.x, a_kicks.y, k & PCR_K_CORNER, fst);
         return gs_corner(c.pos, c.z, c.zfrac);
     }
-    if (moved && k < pic.counts.x) {
+    if (moved) {
         KickNow r = kick_now(k);
         return gs_corner(place_of(r, k), r.z, r.zfrac);
     }
@@ -196,10 +188,6 @@ void main() {
         colour = vec4(c.rgba);
         stq = c.stq;
         fog = c.fog;
-    }
-    if ((a_kicks.w & (pic.counts.x != 0u ? PCR_K_FRAME_ONLY : PCR_K_PICTURE_ONLY)) != 0u) {
-        gone = true;
-        pos = vec2(1.0e9);
     }
     if ((pc.flags & PCR_F_EXACT_Z) != 0u && !gone) {
         // (exact Z: pcr_exact_z.h; a moved sprite's or a moved triangle's corners all made of kicks, or none)

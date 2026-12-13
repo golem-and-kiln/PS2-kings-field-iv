@@ -15,7 +15,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <span>
 
 #include "device.hpp"
 
@@ -28,8 +27,9 @@ struct PlaneEntry {
     uint32_t triangle; // its triangle in the program's triangles
     uint32_t instance; // its draw's instance (gl_InstanceIndex to the program's vertex shader)
     uint32_t place;    // the frame's place in its surface, GS pixels: X bits 0-15, Y 16-31
-    uint32_t scale;    // the target's scale: X bits 0-7, Y 8-15
+    uint32_t scale;    // the target's scale: X bits 0-7, Y 8-15; plane_entry_msaa where it is multisampled
 };
+constexpr uint32_t plane_entry_msaa = 0x10000u;
 
 // The buffers a native program's plane pass reads: its vertex shader's (the canvas's bind_between)
 struct PlaneSources {
@@ -52,9 +52,6 @@ public:
     ~PlanePass();
     PlanePass(const PlanePass &) = delete;
     PlanePass &operator=(const PlanePass &) = delete;
-
-    // These dispatches use the default compute pipeline state and no specialization constants.
-    std::span<Vulkan::Program *const> compute_programs() const;
 
     // Room for count triangles read from sources
     PlaneRoom reserve(const PlaneSources &sources, uint32_t count);

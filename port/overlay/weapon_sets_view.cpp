@@ -82,7 +82,7 @@ bool swap_shown() {
 void key_name(char *out, size_t size) {
     std::snprintf(out, size, "R");
     for (int slot = 0; slot < BINDING_SLOTS; slot++) {
-        int binding = port_controls_binding(ACTION_WEAPON_SWAP, slot);
+        int binding = port_controls_binding(port_controls_layout(), ACTION_WEAPON_SWAP, slot);
         if (binding != 0) {
             port_controls_binding_label(binding, out, size);
             return;

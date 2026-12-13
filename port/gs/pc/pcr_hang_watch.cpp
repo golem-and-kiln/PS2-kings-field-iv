@@ -9,7 +9,9 @@
 #include <mutex>
 #include <thread>
 
-#include "port/thread_name.h"
+#ifdef __linux__
+#include <pthread.h>
+#endif
 
 namespace pcr {
 
@@ -53,7 +55,9 @@ public:
 private:
     // (the watch's thread, "kf4-pc-watch")
     void run() {
-        port_name_thread("kf4-pc-watch");
+#ifdef __linux__
+        pthread_setname_np(pthread_self(), "kf4-pc-watch");
+#endif
         const char *watched = nullptr;
         int looks = 0;
         std::unique_lock<std::mutex> hold(lock_);

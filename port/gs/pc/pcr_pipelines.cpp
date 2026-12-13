@@ -1,4 +1,4 @@
-// The PC renderer's pipelines kept between runs and made ahead (pcr_pipelines.h)
+// The PC renderer's pipelines made ahead when MSAA's samples change (pcr_pipelines.h)
 #include "pcr_pipelines.h"
 
 #include <stdio.h>
@@ -23,22 +23,15 @@
 #include "command_buffer.hpp"
 #include "thread_id.hpp"
 
-extern "C" {
-#include "port/crash_note.h"
-#include "port/profile.h"
-#include "port/thread_name.h"
-#include "port/zones.h"
-}
-
 // (pcr_pipeline_seed.cpp, made by cmake/pipeline_seed.cmake from port/gs/pc/pipeline_seed.bin)
 extern const unsigned char pcr_pipeline_seed[];
 extern const size_t pcr_pipeline_seed_size;
 
 namespace Vulkan {
 // (cmake/granite_pipeline_warm.inc)
-extern void (*kf4_on_compile)(Device *device, const DeferredPipelineCompile &compile, bool compute, int64_t ns,
+extern void (*holyland_on_compile)(Device *device, const DeferredPipelineCompile &compile, bool compute, int64_t ns,
                                    bool sync, bool ok);
-extern void (*kf4_on_render_pass)(Util::Hash hash, const RenderPassInfo &info);
+extern void (*holyland_on_render_pass)(Util::Hash hash, const RenderPassInfo &info);
 } // namespace Vulkan
 
 using namespace Vulkan;
@@ -48,7 +41,7 @@ namespace pcr {
 namespace {
 
 // A compatible render pass's attachments (the canvas's: one colour attachment or none, a depth one or none) and
-// subpasses, as a record names them
+// subpasses: made again with other samples from them
 struct PassDesc {
     uint32_t colours = 0;
     bool depth = false;
@@ -61,9 +54,9 @@ struct PassDesc {
 // made it from, with its program named by the canvas's index of it (warm_watch's: the same across builds, where the
 // program's code may not be) and its render pass by its attachments; plain bytes, zeroed where unused
 struct Record {
-    uint32_t role;       // (warm_watch's index)
-    uint32_t per_sample; // (1: a variant shaded at every sample, of the MSAA the port had: skipped)
-    uint32_t samples;    // (the pass's: 1; more, of the MSAA the port had: skipped)
+    uint32_t role;       // (warm_watch's index; EXTRA_ROLE: the expand pass)
+    uint32_t per_sample; // (1: the program's variant that draws only with MSAA)
+    uint32_t samples;
     uint32_t colours, depth, subpasses;
     VkFormat colour_format, depth_format;
     RenderPassInfo::Subpass subpass[2];
@@ -75,27 +68,32 @@ struct Record {
     uint32_t subpass_index;
     uint32_t subgroup_size_tag;
 };
+constexpr uint32_t EXTRA_ROLE = 1000;
 constexpr size_t RECORDS_MOST = 4096;           // (the list's length at most: the oldest dropped past it)
 constexpr size_t CACHE_BYTES_MOST = 256u << 20; // (a cache file larger than this is not read: made afresh)
-// (no pipeline made before play for this long: the driver is stuck on one, and play goes on without the rest)
-constexpr int64_t PRECOMPILE_STALL_NS = 30'000'000'000;
 
-int64_t steady_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
+struct Kept {
+    DeferredPipelineCompile compile;
+    uint64_t pass = 0;
+};
 
 struct Warm {
     std::mutex lock;
     Device *device = nullptr;
+    std::unordered_map<Program *, WarmProgram> programs; // (by the program and by its per-sample variant)
+    Program *extra = nullptr;
     std::unordered_map<uint64_t, PassDesc> passes;
+    std::unordered_map<uint64_t, Kept> kept;
+    uint64_t serial = 0;                  // (pipelines kept so far)
+    std::array<uint64_t, 9> warmed{};     // (by samples: serial + 1 at the last round made, 0 none)
+    std::atomic<bool> running{false};
+    std::atomic<uint64_t> made{0}, rounds{0};
+    std::atomic<int64_t> ns{0};
     const bool log = getenv("KF4_PC_WARM_LOG") != nullptr; // (each pipeline made, on stderr)
-    // the programs by role (warm_watch's index), and each program's role
-    std::unordered_map<uint32_t, Program *> roles;
-    std::unordered_map<Program *, uint32_t> role_of;
-    std::vector<Program *> compute_programs; // (default state, for startup only)
+    // the programs by role (warm_watch's index), and each program's role (true: its MSAA-only variant)
+    std::unordered_map<uint32_t, WarmProgram> roles;
+    std::unordered_map<Program *, std::pair<uint32_t, bool>> role_of;
     WarmDevice traits; // (warm_watch's)
-    std::vector<DeferredPipelineCompile> drawing; // (warm_drawing's: another renderer's pipelines, listed whole)
 } warm;
 
 // The pipelines kept between runs (pcr_pipelines.h, "Between runs"): the Vulkan pipeline cache's file and the list of
@@ -119,19 +117,17 @@ struct Store {
     std::atomic<size_t> ahead_total{0};
     std::atomic<unsigned> ahead_threads{0};
     std::chrono::steady_clock::time_point ahead_start;
-    std::atomic<int64_t> ahead_progress_ns{0}; // (steady clock: when the last pipeline ahead was made, or the start)
     std::mutex hashes_lock;
     std::unordered_set<uint64_t> hashes; // (the pipelines asked of the threads making ahead: each made once)
     // made before play (precompile): asked for with the settings, started once the canvas's programs are known too
     bool pre_on = true, pre_asked = false;
     std::atomic<bool> pre_wanted{false}, pre_gave_up{false};
+    uint32_t pre_samples = 1;
     std::chrono::steady_clock::time_point pre_asked_at;
     size_t pre_seed = 0, pre_list = 0; // (the pipelines asked for: from the seed for these settings, from the list)
-    std::vector<FullscreenPipeline> pre_fullscreen;
-    std::vector<Program *> pre_compute; // (post-processing's compute programs)
-    // attachments of the formats the list's passes have (made by the threads making ahead)
+    // attachments of the formats and samples the list's passes have (made by the threads making ahead)
     std::mutex images_lock;
-    std::map<std::pair<VkFormat, VkFormat>, std::pair<ImageHandle, ImageHandle>> images;
+    std::map<std::tuple<VkFormat, VkFormat, uint32_t>, std::pair<ImageHandle, ImageHandle>> images;
     // the saver: every SAVE_EVERY, the files written again when something is new
     std::thread saver;
     std::condition_variable wake;
@@ -178,37 +174,32 @@ void on_compile(Device *, const DeferredPipelineCompile &compile, bool compute, 
     if (ok) {
         store.compiles++;
     }
-    if (sync && !on_warm_thread && ns > 0) {
-        // (a draw waited for it: Shift+P's count of them, and the frame profiler's zone on the drawing thread)
-        static const ZoneId zone = port_zone_id("pipeline made while a draw waited", ZONE_WAIT);
-        port_profile_compile(uint64_t(ns));
-        uint64_t now = port_profile_now_ns();
-        port_zone_after(zone, now > uint64_t(ns) ? now - uint64_t(ns) : 0);
-    }
-    if (compute) {
-        if (warm.log && ok) {
-            fprintf(stderr, "[warm] %s %s compute %016llx: %.1f ms\n", on_warm_thread ? "ahead" : "dispatch",
-                    sync ? "sync" : "async", (unsigned long long)compile.hash, double(ns) / 1e6);
-        }
-        return;
-    }
-    if (!ok) {
+    if (compute || !ok) {
         return;
     }
     std::lock_guard<std::mutex> hold(warm.lock);
-    auto pa = warm.passes.find(uint64_t(compile.compatible_render_pass->get_hash()));
     if (warm.log) {
-        auto ro = warm.role_of.find(compile.program);
-        fprintf(stderr, "[warm] %s %s program %p (role %d), colours %u depth %u subpasses %u: %.1f ms, hash %016llx\n",
+        auto pr = warm.programs.find(compile.program);
+        auto pa = warm.passes.find(uint64_t(compile.compatible_render_pass->get_hash()));
+        fprintf(stderr, "[warm] %s %s program %p (base %p), colours %u depth %u subpasses %u, samples %u: %.1f ms\n",
                 on_warm_thread ? "ahead" : "draw", sync ? "sync" : "async", (void *)compile.program,
-                ro != warm.role_of.end() ? int(ro->second) : -1, pa != warm.passes.end() ? pa->second.colours : 9,
-                pa != warm.passes.end() ? pa->second.depth : 9, pa != warm.passes.end() ? pa->second.subpasses : 9,
-                double(ns) / 1e6, (unsigned long long)compile.hash);
+                pr != warm.programs.end() ? (void *)pr->second.program : nullptr,
+                pa != warm.passes.end() ? pa->second.colours : 9, pa != warm.passes.end() ? pa->second.depth : 9,
+                pa != warm.passes.end() ? pa->second.subpasses : 9,
+                compile.compatible_render_pass->get_sample_count(compile.subpass_index), double(ns) / 1e6);
     }
-    if (on_warm_thread || pa == warm.passes.end()) {
+    if (on_warm_thread) {
         return;
     }
-    remember(compile, pa->second);
+    if (!warm.programs.count(compile.program) || warm.kept.count(uint64_t(compile.hash))) {
+        return;
+    }
+    auto pass = warm.passes.find(uint64_t(compile.compatible_render_pass->get_hash()));
+    if (pass != warm.passes.end()) {
+        remember(compile, pass->second);
+    }
+    warm.kept[uint64_t(compile.hash)] = {compile, uint64_t(compile.compatible_render_pass->get_hash())};
+    warm.serial++;
 }
 
 // One pipeline made from compile with program and the pass, unless made already
@@ -216,14 +207,71 @@ void make(Device &device, DeferredPipelineCompile compile, Program *program, con
     compile.program = program;
     compile.layout = program->get_pipeline_layout();
     compile.compatible_render_pass = &pass;
-    compile.cache = CommandBuffer::kf4_pipeline_cache(&device);
-    CommandBuffer::kf4_rehash(compile, false);
+    compile.cache = CommandBuffer::holyland_pipeline_cache(&device);
+    CommandBuffer::holyland_rehash(compile, false);
     if (program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE) {
         return;
     }
     if (CommandBuffer::build_graphics_pipeline(&device, compile, CommandBuffer::CompileMode::Sync).pipeline) {
-        store.ahead_made++;
+        warm.made++;
     }
+}
+
+// (the warm thread) Every pipeline kept made at samples, its program's variants with it; colour and depth: images of
+// the canvas's formats at samples, the passes' attachments
+void round(uint32_t samples, std::vector<Kept> kept, std::unordered_map<uint64_t, PassDesc> passes,
+           std::unordered_map<Program *, WarmProgram> programs, Program *extra, const ImageView *colour,
+           const ImageView *depth, uint64_t serial) {
+    auto start = std::chrono::steady_clock::now();
+    Device &device = *warm.device;
+    std::atomic<bool> extra_made{false};
+    std::atomic<size_t> next{0};
+    // (on half the cores, the game playing meanwhile: with the pipelines made before play kept too, a round has
+    // hundreds to make)
+    auto work = [&] {
+        on_warm_thread = true;
+        Util::register_thread_index(0); // (as start_ahead's threads)
+        for (size_t i = next++; i < kept.size(); i = next++) {
+            const Kept &k = kept[i];
+            auto p = passes.find(k.pass);
+            auto prog = programs.find(k.compile.program);
+            if (p == passes.end() || prog == programs.end() || (p->second.depth && !depth)) {
+                continue;
+            }
+            const PassDesc &d = p->second;
+            RenderPassInfo info;
+            info.num_color_attachments = d.colours;
+            if (d.colours) {
+                info.color_attachments[0] = colour;
+            }
+            info.depth_stencil = d.depth ? depth : nullptr;
+            info.num_subpasses = d.subpasses;
+            info.subpasses = d.subpasses ? d.subpass.data() : nullptr;
+            const RenderPass &pass = CommandBuffer::holyland_render_pass(&device, info);
+            make(device, k.compile, prog->second.program, pass);
+            if (samples > 1 && prog->second.per_sample) {
+                make(device, k.compile, prog->second.per_sample, pass);
+            }
+            if (samples > 1 && extra && d.colours == 1 && !d.depth && d.subpasses == 0 && !extra_made.exchange(true)) {
+                make(device, k.compile, extra, pass);
+            }
+        }
+    };
+    unsigned cores = std::thread::hardware_concurrency();
+    unsigned threads = std::max(1u, std::min(unsigned(kept.size() / 4 + 1), cores / 2));
+    std::vector<std::thread> helpers;
+    for (unsigned t = 1; t < threads; t++) {
+        helpers.emplace_back(work);
+    }
+    work();
+    for (std::thread &t : helpers) {
+        t.join();
+    }
+    warm.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+    warm.rounds++;
+    std::lock_guard<std::mutex> hold(warm.lock);
+    warm.warmed[samples] = serial + 1;
+    warm.running = false;
 }
 
 // ---- Between runs ----
@@ -235,9 +283,10 @@ void remember(const DeferredPipelineCompile &compile, const PassDesc &pass) {
         return;
     }
     Record r;
-    memset(static_cast<void *>(&r), 0, sizeof(r)); // (padding too: the records are written as bytes)
-    r.role = role->second;
-    r.samples = 1;
+    memset(&r, 0, sizeof(r));
+    r.role = role->second.first;
+    r.per_sample = role->second.second ? 1 : 0;
+    r.samples = compile.compatible_render_pass->get_sample_count(compile.subpass_index);
     r.colours = pass.colours;
     r.depth = pass.depth ? 1 : 0;
     r.subpasses = pass.subpasses;
@@ -340,8 +389,9 @@ void load_list() {
     for (uint32_t i = 0; i < got.count; i++) {
         Record r;
         memcpy(&r, bytes.data() + sizeof(got) + size_t(i) * sizeof(Record), sizeof(r));
-        if (r.subpasses > 2 || r.colours > 1 || r.depth > 1 || r.samples != 1 || r.per_sample != 0) {
-            continue; // (a multisampled pass's: of the MSAA the port had)
+        if (r.subpasses > 2 || r.colours > 1 || r.depth > 1 || r.samples == 0 || r.samples > 8 ||
+            (r.samples & (r.samples - 1)) != 0) {
+            continue;
         }
         if (store.record_keys.insert(record_key(r)).second) {
             store.records.push_back(r);
@@ -420,21 +470,11 @@ void save_locked() {
     }
 }
 
-// (store.lock held) Whether threads are making pipelines ahead now
-bool making_ahead() {
-    return store.ahead_started && store.ahead_done.load() < store.ahead_total.load() && !store.ahead_stop;
-}
-
-// (its own thread) The files written every SAVE_EVERY. Not while pipelines are made ahead: the cache read out
-// (vkGetPipelineCacheData) while a dozen threads add to it is allowed, but it is where a driver's own locking is
-// tested hardest (a player's crash in AMD's Windows driver at 76% of "Preparing shaders", 2026-11-19), for no gain:
-// the next tick after they are done writes them.
 void saver() {
-    port_name_thread("kf4-pc-save");
     std::unique_lock<std::mutex> hold(store.lock);
     while (!store.stopping) {
         store.wake.wait_for(hold, SAVE_EVERY);
-        if (!store.stopping && !making_ahead()) {
+        if (!store.stopping) {
             save_locked();
         }
     }
@@ -442,18 +482,20 @@ void saver() {
 
 bool format_ok(Device &device, VkFormat format, VkFormatFeatureFlags2 need);
 
-// Attachments of a record's formats, made as the canvas makes its own: the render passes made from them are the
-// canvas's (a compatible pass is named by its attachments' formats, samples and layout, ImageLayout::General). Made by any thread: never drawn into, so made
+// Attachments of a record's formats and samples, made as the canvas makes its own for the pipelines made ahead
+// (make_warm_images): the render passes made from them are the canvas's (a compatible pass is named by its
+// attachments' formats, samples and layout, ImageLayout::General). Made by any thread: never drawn into, so made
 // with no first layout (VK_IMAGE_LAYOUT_UNDEFINED), whose change Granite would record in a command buffer of the
 // thread's own
 std::pair<ImageHandle, ImageHandle> &images_for(Device &device, const Record &r) {
     std::lock_guard<std::mutex> hold(store.images_lock);
-    auto &slot = store.images[{r.colour_format, r.depth_format}];
+    auto &slot = store.images[{r.colour_format, r.depth_format, r.samples}];
     if (!slot.first && r.colours && format_ok(device, r.colour_format, VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT)) {
         ImageCreateInfo info = ImageCreateInfo::render_target(16, 16, r.colour_format);
         info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         info.layout = ImageLayout::General;
         info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        info.samples = VkSampleCountFlagBits(r.samples);
         slot.first = device.create_image(info, nullptr);
     }
     if (!slot.second && r.depth && format_ok(device, r.depth_format, VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) {
@@ -461,6 +503,7 @@ std::pair<ImageHandle, ImageHandle> &images_for(Device &device, const Record &r)
         info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         info.layout = ImageLayout::General;
         info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        info.samples = VkSampleCountFlagBits(r.samples);
         slot.second = device.create_image(info, nullptr);
     }
     return slot;
@@ -471,10 +514,19 @@ bool format_ok(Device &device, VkFormat format, VkFormatFeatureFlags2 need) {
 }
 
 // (a thread making ahead) One record's pipeline made, through the cache
-void make_ahead(Device &device, const Record &r, Program *program) {
-    if (!program || r.samples != 1 || r.per_sample != 0 ||
-        (r.colours && !format_ok(device, r.colour_format, VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT)) ||
+void make_ahead(Device &device, const Record &r, const std::unordered_map<uint32_t, WarmProgram> &roles) {
+    auto role = roles.find(r.role);
+    Program *program = nullptr;
+    if (role != roles.end()) {
+        program = r.per_sample ? role->second.per_sample : role->second.program;
+    }
+    if (!program || (r.colours && !format_ok(device, r.colour_format, VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT)) ||
         (r.depth && !format_ok(device, r.depth_format, VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT))) {
+        store.ahead_skipped++;
+        return;
+    }
+    const VkPhysicalDeviceLimits &limits = device.get_gpu_properties().limits;
+    if (!(r.samples & limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts)) {
         store.ahead_skipped++;
         return;
     }
@@ -491,7 +543,7 @@ void make_ahead(Device &device, const Record &r, Program *program) {
     info.depth_stencil = r.depth ? &images.second->get_view() : nullptr;
     info.num_subpasses = r.subpasses;
     info.subpasses = r.subpasses ? r.subpass : nullptr;
-    const RenderPass &pass = CommandBuffer::kf4_render_pass(&device, info);
+    const RenderPass &pass = CommandBuffer::holyland_render_pass(&device, info);
     DeferredPipelineCompile compile;
     memset(&compile, 0, sizeof(compile));
     memcpy(&compile.static_state, &r.static_state, sizeof(r.static_state));
@@ -520,152 +572,58 @@ void make_ahead(Device &device, const Record &r, Program *program) {
         named.program = program;
         named.layout = program->get_pipeline_layout();
         named.compatible_render_pass = &pass;
-        CommandBuffer::kf4_rehash(named, false);
+        CommandBuffer::holyland_rehash(named, false);
         std::lock_guard<std::mutex> hold(store.hashes_lock);
         if (!store.hashes.insert(uint64_t(named.hash)).second) {
             return;
         }
     }
+    uint64_t before = warm.made.load();
     auto start = std::chrono::steady_clock::now();
     make(device, compile, program, pass);
     store.ahead_ns +=
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
-}
-
-// The plane pass dispatches with a fresh command buffer's default compute state.
-void make_compute_ahead(Device &device, Program *program) {
-    DeferredPipelineCompile compile{};
+    if (warm.made.load() != before) {
+        warm.made--; // (counted as made ahead between runs, not for a change of samples)
+        store.ahead_made++;
+    }
+    // kept as a pipeline drawn with is (on_compile): made again at a new count if MSAA's samples change
     compile.program = program;
     compile.layout = program->get_pipeline_layout();
-    compile.cache = CommandBuffer::kf4_pipeline_cache(&device);
-    CommandBuffer::kf4_rehash(compile, true);
-    if (program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE) {
-        return;
+    compile.compatible_render_pass = &pass;
+    compile.cache = CommandBuffer::holyland_pipeline_cache(&device);
+    CommandBuffer::holyland_rehash(compile, false);
+    std::lock_guard<std::mutex> hold(warm.lock);
+    uint64_t pass_hash = uint64_t(pass.get_hash());
+    if (warm.programs.count(program) && warm.passes.count(pass_hash) && !warm.kept.count(uint64_t(compile.hash))) {
+        warm.kept[uint64_t(compile.hash)] = {compile, pass_hash};
+        warm.serial++;
     }
-    auto start = std::chrono::steady_clock::now();
-    if (CommandBuffer::build_compute_pipeline(&device, compile, CommandBuffer::CompileMode::Sync).pipeline) {
-        store.ahead_made++;
-    }
-    store.ahead_ns +=
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
 }
 
-// (a thread making ahead) One of warm_drawing's pipelines made, through the cache, unless made already
-void make_listed(Device &device, DeferredPipelineCompile compile) {
-    {
-        std::lock_guard<std::mutex> hold(store.hashes_lock);
-        if (!store.hashes.insert(uint64_t(compile.hash)).second) {
-            return;
-        }
-    }
-    compile.cache = CommandBuffer::kf4_pipeline_cache(&device);
-    if (compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE) {
-        return;
-    }
-    auto start = std::chrono::steady_clock::now();
-    if (CommandBuffer::build_graphics_pipeline(&device, compile, CommandBuffer::CompileMode::Sync).pipeline) {
-        store.ahead_made++;
-    } else if (!store.ahead_stop.exchange(true)) {
-        // (a driver out of memory for pipelines, as an HD 7800's was after about 28,700: the rest made at their first
-        // draws, so that what is left of the GPU's memory is play's)
-        fprintf(stderr, "[pcr] a pipeline made ahead failed: no more made ahead, the rest at their first draws\n");
-    }
-    store.ahead_ns +=
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
-}
-
-// A pipeline to make: a record (the canvas's, or a post-processing pass's) and its program, or one listed whole
-// (warm_drawing's: listed)
-struct GraphicsJob {
-    Record record{};
-    Program *program = nullptr;
-    bool listed = false;
-    DeferredPipelineCompile compile{};
-};
-
-Record fullscreen_record(VkFormat format) {
-    Record r{};
-    r.samples = 1;
-    r.colours = 1;
-    r.colour_format = format;
-    // The AA and scaling passes use opaque state with culling and depth disabled.
-    auto &state = r.static_state.state;
-    state.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    state.cull_mode = VK_CULL_MODE_NONE;
-    state.depth_compare = VK_COMPARE_OP_GREATER_OR_EQUAL;
-    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    state.write_mask = ~0u;
-    return r;
-}
-
-// (store.lock and warm.lock held) Build the list in the background or the startup work while the game waits.
-void start_ahead(const std::vector<Record> &list, std::vector<Program *> compute,
-                 std::span<const FullscreenPipeline> fullscreen, unsigned threads,
-                 std::span<const DeferredPipelineCompile> listed = {}) {
-    const size_t total = list.size() + compute.size() + fullscreen.size() + listed.size();
-    if (store.ahead_started || !store.open || total == 0 || !warm.device) {
+// (store.lock and warm.lock held) Records' pipelines made on threads of their own, in their order: the list's while
+// the game runs (a draw that wants one not made yet makes it itself, as without the list), or before play
+// (start_precompile: the seed's and the list's, on every core but one, while the game waits)
+void start_ahead(std::vector<Record> list, unsigned threads) {
+    if (store.ahead_started || !store.open || list.empty() || !warm.device) {
         return;
     }
     store.ahead_started = true;
-    auto graphics = std::make_shared<std::vector<GraphicsJob>>();
-    graphics->reserve(list.size() + fullscreen.size() + listed.size());
-    for (const FullscreenPipeline &pass : fullscreen) {
-        graphics->push_back({fullscreen_record(pass.format), pass.program});
-    }
-    for (const DeferredPipelineCompile &compile : listed) {
-        graphics->push_back({{}, compile.program, true, compile});
-    }
-    for (const Record &record : list) {
-        auto role = warm.roles.find(record.role);
-        graphics->push_back({record, role == warm.roles.end() ? nullptr : role->second});
-    }
-    auto compute_programs = std::make_shared<std::vector<Program *>>(std::move(compute));
+    auto records = std::make_shared<std::vector<Record>>(std::move(list));
+    auto roles = std::make_shared<std::unordered_map<uint32_t, WarmProgram>>(warm.roles);
     auto next = std::make_shared<std::atomic<size_t>>(0);
-    store.ahead_total = total;
+    store.ahead_total = records->size();
     store.ahead_start = std::chrono::steady_clock::now();
-    store.ahead_progress_ns = steady_ns();
     Device *device = warm.device;
     for (unsigned t = 0; t < threads; t++) {
         store.ahead.emplace_back([=] {
-            port_name_thread("kf4-pc-ahead");
             on_warm_thread = true;
             // (Granite's compile log names a thread by its index: these threads request no command buffer, the only
             // other use of it, so the canvas thread's index stands in, as an unregistered thread's would)
             Util::register_thread_index(0);
-            for (size_t i = (*next)++; i < total && !store.ahead_stop; i = (*next)++) {
-                char note[192];
-                if (i < compute_programs->size()) {
-                    snprintf(note, sizeof note, "making pipeline %zu of %zu ahead (compute program %zu)", i + 1, total,
-                             i);
-                    port_crash_note_set(note);
-                    make_compute_ahead(*device, (*compute_programs)[i]);
-                } else if (const GraphicsJob &job = (*graphics)[i - compute_programs->size()]; job.listed) {
-                    const auto &st = job.compile.static_state.state;
-                    snprintf(note, sizeof note,
-                             "making pipeline %zu of %zu ahead (listed, program %016llx, pass %016llx, depth test %u "
-                             "compare %u, blend %u, dynamic %u%u, hash %016llx)",
-                             i + 1, total, (unsigned long long)job.program->get_hash(),
-                             (unsigned long long)job.compile.compatible_render_pass->get_hash(),
-                             unsigned(st.depth_test), unsigned(st.depth_compare), unsigned(st.blend_enable),
-                             unsigned(st.dynamic_ds), unsigned(st.dynamic_blend), (unsigned long long)job.compile.hash);
-                    port_crash_note_set(note);
-                    make_listed(*device, job.compile);
-                } else {
-                    const auto &st = job.record.static_state.state;
-                    snprintf(note, sizeof note,
-                             "making pipeline %zu of %zu ahead (role %u, colour format %d, depth format %d, depth test "
-                             "%u compare %u, stencil %u, blend %u, dynamic %u%u, record %016llx)",
-                             i + 1, total, unsigned(job.record.role), int(job.record.colour_format),
-                             int(job.record.depth ? job.record.depth_format : VK_FORMAT_UNDEFINED),
-                             unsigned(st.depth_test), unsigned(st.depth_compare), unsigned(st.stencil_test),
-                             unsigned(st.blend_enable), unsigned(st.dynamic_ds), unsigned(st.dynamic_blend),
-                             (unsigned long long)record_key(job.record));
-                    port_crash_note_set(note);
-                    make_ahead(*device, job.record, job.program);
-                }
-                port_crash_note_set("");
-                store.ahead_progress_ns = steady_ns();
-                if (++store.ahead_done == total) {
+            for (size_t i = (*next)++; i < records->size() && !store.ahead_stop; i = (*next)++) {
+                make_ahead(*device, (*records)[i], *roles);
+                if (++store.ahead_done == records->size()) {
                     store.ahead_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                               std::chrono::steady_clock::now() - store.ahead_start)
                                               .count();
@@ -674,7 +632,7 @@ void start_ahead(const std::vector<Record> &list, std::vector<Program *> compute
                                 "[pcr] pipelines made ahead: %llu made, %llu skipped, of %zu asked for, in %.1f ms on "
                                 "%u threads\n",
                                 (unsigned long long)store.ahead_made.load(),
-                                (unsigned long long)store.ahead_skipped.load(), total,
+                                (unsigned long long)store.ahead_skipped.load(), records->size(),
                                 double(store.ahead_wall_ns) / 1e6, threads);
                     }
                 }
@@ -688,8 +646,7 @@ void start_ahead(const std::vector<Record> &list, std::vector<Program *> compute
 
 // The seed (pcr_pipeline_seed.cpp, made by cmake/pipeline_seed.cmake from port/gs/pc/pipeline_seed.bin, which
 // tools/pipeline_seed.py makes from tours of the game): the canvas's pipelines drawn with, each as the list keeps it,
-// with the MSAA samples of the run it was drawn in (the port had MSAA until 2026-11-16: only the runs at 1 are
-// used). Renderer state only (programs by the canvas's index, Granite's
+// with the MSAA samples of the run it was drawn in. Renderer state only (programs by the canvas's index, Granite's
 // state, attachment formats), none of the game's data. Drawn with KF4_PC_DYNAMIC=0 (no dynamic state), so that every
 // state a draw had is there; with the device's dynamic state put in, those that differ only there are one pipeline.
 struct SeedEntry {
@@ -718,97 +675,10 @@ bool is_depth_format(VkFormat f) {
     return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT;
 }
 
-// (pcr_pipelines.h's WarmDevice::decal_roles) A seed record of a batch program's that tests Z GEQUAL, as drawn by
-// pcr_canvas.cpp's settle_decal_depth: each state there sets, on the state the record has; none when it is not such a
-// record
-std::vector<Record> decal_states(const Record &r, const WarmDevice &t) {
-    std::vector<Record> out;
-    const auto &st = r.static_state.state;
-    if (r.role >= t.decal_roles || !r.depth || !st.depth_test || st.depth_compare != VK_COMPARE_OP_GREATER_OR_EQUAL) {
-        return out;
-    }
-    auto stencil = [](Record &d, bool on, VkCompareOp compare, VkStencilOp pass) {
-        auto &ds = d.static_state.state;
-        ds.stencil_test = on ? 1 : 0;
-        ds.stencil_front_compare_op = ds.stencil_back_compare_op = compare;
-        ds.stencil_front_pass = ds.stencil_back_pass = pass;
-        ds.stencil_front_fail = ds.stencil_back_fail = VK_STENCIL_OP_KEEP;
-        ds.stencil_front_depth_fail = ds.stencil_back_depth_fail = VK_STENCIL_OP_KEEP;
-    };
-    Record mark = r; // (mark_decal_won: the stencil's test on in the passes that write Z, its ops set in each)
-    stencil(mark, st.depth_write != 0, VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE);
-    out.push_back(mark);
-    Record reset = r; // (the depth reset)
-    reset.role = t.depth_reset_first + r.role % t.decal_programs;
-    reset.per_sample = 0;
-    reset.static_state.state.depth_write = 1;
-    reset.static_state.state.depth_compare = VK_COMPARE_OP_ALWAYS;
-    reset.static_state.state.blend_enable = 0;
-    reset.static_state.state.write_mask = 0;
-    stencil(reset, true, VK_COMPARE_OP_EQUAL, VK_STENCIL_OP_ZERO);
-    out.push_back(reset);
-    Record again = reset; // (the passes again, with the decal's own depth)
-    again.role = r.role % t.decal_programs;
-    again.per_sample = r.per_sample;
-    again.static_state.state.depth_compare = VK_COMPARE_OP_GREATER_OR_EQUAL;
-    again.static_state.state.stencil_test = 0;
-    out.push_back(again);
-    Record colour = r; // (decal_depth_first: its passes after its depth, writing none; made for every program's)
-    colour.static_state.state.depth_write = 0;
-    out.push_back(colour);
-    return out;
-}
-
-// (the depth rule) Whether a record is of a batch program's (roles 0-9, 11-20) that tests Z GEQUAL or GREATER, drawn
-// with the rule's program instead; rule: that record
-bool rule_record(const Record &r, const WarmDevice &t, Record &rule) {
-    const auto &st = r.static_state.state;
-    bool tests = r.depth && st.depth_test &&
-                 (st.depth_compare == VK_COMPARE_OP_GREATER_OR_EQUAL || st.depth_compare == VK_COMPARE_OP_GREATER ||
-                  (t.rule_always && st.depth_compare == VK_COMPARE_OP_ALWAYS && st.depth_write));
-    bool batch = r.role < 10 || (r.role >= 11 && r.role < 21);
-    if (t.rule_first == 0 || !tests || !batch) {
-        return false;
-    }
-    uint32_t kind = r.role < 5 ? 0 : r.role < 10 ? 1 : r.role < 16 ? 2 : 3; // (plain, early, the runs' two)
-    uint32_t v = r.role < 10 ? r.role % 5 : (r.role - 11) % 5;
-    rule = r;
-    rule.role = t.rule_first + 5 * kind + v;
-    return true;
-}
-
-// (the depth rule's own copy, WarmDevice::zclear_role) The copy's clear in a record's pass: pcr_canvas.cpp's
-// clear_depth_copy's state (set_opaque_state, then no culling, no depth or stencil test, no blend, nothing written)
-bool zclear_record(const Record &r, const WarmDevice &t, Record &z) {
-    if (t.zclear_role == 0 || !r.depth) {
-        return false;
-    }
-    memset(static_cast<void *>(&z), 0, sizeof(z));
-    z.role = t.zclear_role;
-    z.samples = r.samples;
-    z.colours = r.colours;
-    z.depth = r.depth;
-    z.subpasses = r.subpasses;
-    z.colour_format = r.colour_format;
-    z.depth_format = r.depth_format;
-    memcpy(z.subpass, r.subpass, sizeof(z.subpass));
-    z.subpass_index = r.subpass_index;
-    z.subgroup_size_tag = r.subgroup_size_tag;
-    auto &st = z.static_state.state;
-    st.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    st.cull_mode = VK_CULL_MODE_NONE;
-    st.depth_compare = VK_COMPARE_OP_GREATER_OR_EQUAL;
-    st.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    st.write_mask = 0;
-    st.dynamic_ds = r.static_state.state.dynamic_ds;
-    st.dynamic_blend = r.static_state.state.dynamic_blend;
-    return true;
-}
-
-// (warm.lock held) The seed's pipelines for this device: those of the runs without MSAA, the canvas's formats and
-// dynamic state put in. Empty when the seed is not of this build's layout (Granite's state changed:
-// tools/pipeline_seed.py makes it again).
-std::vector<Record> seed_for_device() {
+// (warm.lock held) The seed's pipelines for these settings and this device: those of the runs at 1x, and with MSAA
+// those of the runs with MSAA (at the count asked); the canvas's formats and dynamic state put in. Empty when the seed is not of this
+// build's layout (Granite's state changed: tools/pipeline_seed.py makes it again).
+std::vector<Record> seed_for(uint32_t samples) {
     std::vector<Record> out;
     if (pcr_pipeline_seed_size < sizeof(SeedHeader)) {
         return out;
@@ -828,9 +698,13 @@ std::vector<Record> seed_for_device() {
         SeedEntry e;
         memcpy(&e, pcr_pipeline_seed + sizeof(got) + size_t(i) * sizeof(SeedEntry), sizeof(e));
         Record &r = e.record;
-        // (the runs with MSAA, of the MSAA the port had: not used)
-        if (e.run_samples != 1 || r.samples != 1 || r.per_sample != 0) {
+        // (the runs at 1x: their passes drawn at 1x, which a run with MSAA draws some of too (Z-only and 2D ones); the
+        // runs with MSAA only with MSAA)
+        if ((e.run_samples > 1 && samples <= 1) || (r.per_sample && samples <= 1)) {
             continue;
+        }
+        if (samples > 1 && e.run_samples > 1 && r.samples == e.run_samples) {
+            r.samples = samples;
         }
         if (r.depth && is_depth_format(r.depth_format) && t.depth_format != VK_FORMAT_UNDEFINED) {
             r.depth_format = t.depth_format;
@@ -840,59 +714,29 @@ std::vector<Record> seed_for_device() {
         if (r.colours && is_colour_format(r.colour_format)) {
             r.colour_format = VK_FORMAT_R8G8B8A8_UNORM; // (the colour surfaces' format)
         }
-        Record rule;
-        if (rule_record(r, t, rule)) {
-            r = rule; // (the program drawn with it: the rule's)
-        }
         if (keys.insert(record_key(r)).second) {
             out.push_back(r);
-        }
-        Record z;
-        if (zclear_record(r, t, z) && keys.insert(record_key(z)).second) {
-            out.push_back(z);
-        }
-        if (t.date_mark_role != 0 && r.role == 10) {
-            Record mark = r; // (DATE's set-up, marking the copy: its state)
-            mark.role = t.date_mark_role;
-            if (keys.insert(record_key(mark)).second) {
-                out.push_back(mark);
-            }
-        }
-        for (const Record &d : decal_states(r, t)) {
-            if (keys.insert(record_key(d)).second) {
-                out.push_back(d);
-            }
         }
     }
     return out;
 }
 
 // (store.lock and warm.lock held) Made before play, once both the settings (precompile) and the programs
-// (warm_watch) are known: fixed compute, active post-processing, the seed for these settings, and the list.
+// (warm_watch) are known: the seed's for these settings, then the list's
 void start_precompile() {
     if (!store.pre_asked || store.ahead_started || !warm.device) {
         return;
     }
-    // (the seed and the list name the canvas's programs: under another renderer, warm_drawing's list in their place)
-    std::vector<Record> list = warm.roles.empty() ? std::vector<Record>() : seed_for_device();
+    std::vector<Record> list = seed_for(store.pre_samples);
     store.pre_seed = list.size();
-    store.pre_list = warm.roles.empty() ? 0 : store.records.size();
-    if (store.pre_list) {
-        list.insert(list.end(), store.records.begin(), store.records.end());
-    }
+    store.pre_list = store.records.size();
+    list.insert(list.end(), store.records.begin(), store.records.end());
     unsigned cores = std::thread::hardware_concurrency();
     {
-        fprintf(stderr, "[pcr] pipelines made before play: %zu from the seed, %zu from the list, %zu listed by the "
-                        "renderer, %zu fixed compute, %zu post-processing\n",
-                store.pre_seed, store.pre_list, warm.drawing.size(), warm.compute_programs.size(),
-                store.pre_fullscreen.size());
+        fprintf(stderr, "[pcr] pipelines made before play: %zu from the seed (samples %u), %zu from the list\n",
+                store.pre_seed, store.pre_samples, store.pre_list);
     }
-    std::vector<Program *> compute = warm.compute_programs;
-    compute.insert(compute.end(), store.pre_compute.begin(), store.pre_compute.end());
-    start_ahead(list, std::move(compute), store.pre_fullscreen, cores > 2 ? cores - 1 : 1, warm.drawing);
-    warm.drawing.clear();
-    store.pre_fullscreen.clear();
-    store.pre_compute.clear();
+    start_ahead(std::move(list), cores > 2 ? cores - 1 : 1);
     if (!store.ahead_started) {
         store.pre_wanted = false; // (nothing to make)
     }
@@ -900,66 +744,44 @@ void start_precompile() {
 
 } // namespace
 
-void warm_watch(Device &device, Program *const *programs, uint32_t count, const WarmDevice &traits,
-                std::span<Program *const> compute_programs) {
+void warm_watch(Device &device, const WarmProgram *programs, uint32_t count, Program *extra, const WarmDevice &traits) {
     std::lock_guard<std::mutex> hold_store(store.lock);
     std::lock_guard<std::mutex> hold(warm.lock);
     warm.device = &device;
     warm.traits = traits;
     for (uint32_t i = 0; i < count; i++) {
-        if (programs[i]) {
-            warm.roles[i] = programs[i];
-            warm.role_of[programs[i]] = i;
+        warm.programs[programs[i].program] = programs[i];
+        warm.roles[i] = programs[i];
+        warm.role_of[programs[i].program] = {i, false};
+        if (programs[i].per_sample) {
+            warm.programs[programs[i].per_sample] = programs[i];
+            warm.role_of[programs[i].per_sample] = {i, true};
         }
     }
-    warm.compute_programs.clear();
-    for (Program *program : compute_programs) {
-        if (program) {
-            warm.compute_programs.push_back(program);
-        }
+    if (extra) {
+        warm.extra = extra;
+        warm.programs[extra] = {extra, nullptr}; // (kept and listed as the others are)
+        warm.roles[EXTRA_ROLE] = {extra, nullptr};
+        warm.role_of[extra] = {EXTRA_ROLE, false};
     }
-    Vulkan::kf4_on_compile = on_compile;
-    Vulkan::kf4_on_render_pass = on_render_pass;
+    Vulkan::holyland_on_compile = on_compile;
+    Vulkan::holyland_on_render_pass = on_render_pass;
     if (store.pre_on) {
         start_precompile(); // (when the settings came first)
     } else if (store.ahead_on) {
-        start_ahead(store.records, {}, {}, std::max(1u, std::min(4u, std::thread::hardware_concurrency() / 4)));
+        start_ahead(store.records, std::max(1u, std::min(4u, std::thread::hardware_concurrency() / 4)));
     }
 }
 
-void warm_drawing(Device &device, std::vector<DeferredPipelineCompile> graphics,
-                  std::span<Program *const> compute_programs) {
-    std::lock_guard<std::mutex> hold_store(store.lock);
-    std::lock_guard<std::mutex> hold(warm.lock);
-    warm.device = &device;
-    warm.drawing = std::move(graphics);
-    warm.compute_programs.clear();
-    for (Program *program : compute_programs) {
-        if (program) {
-            warm.compute_programs.push_back(program);
-        }
-    }
-    Vulkan::kf4_on_compile = on_compile;
-    Vulkan::kf4_on_render_pass = on_render_pass;
-    if (store.pre_on) {
-        start_precompile(); // (when the settings came first)
-    } else if (store.ahead_on) {
-        start_ahead({}, warm.compute_programs, {}, std::max(1u, std::min(4u, std::thread::hardware_concurrency() / 4)),
-                    warm.drawing);
-        warm.drawing.clear();
-    }
-}
-
-void precompile(std::vector<FullscreenPipeline> fullscreen, std::vector<Program *> compute) {
+void precompile(uint32_t samples) {
     std::lock_guard<std::mutex> hold_store(store.lock);
     std::lock_guard<std::mutex> hold(warm.lock);
     if (!store.open || !store.pre_on || store.pre_asked) {
         return;
     }
     store.pre_asked = true;
-    store.pre_fullscreen = std::move(fullscreen);
-    store.pre_compute = std::move(compute);
     store.pre_wanted = true;
+    store.pre_samples = samples;
     store.pre_asked_at = std::chrono::steady_clock::now();
     start_precompile(); // (when the programs came first)
 }
@@ -979,18 +801,7 @@ bool precompile_running() {
         }
         return store.pre_wanted;
     }
-    if (store.ahead_done.load() >= store.ahead_total.load() || store.ahead_stop) {
-        return false;
-    }
-    // (a driver that never returns from one pipeline: the game is not held on a black screen for it)
-    if (steady_ns() - store.ahead_progress_ns.load() > PRECOMPILE_STALL_NS && !store.pre_gave_up.exchange(true)) {
-        fprintf(stderr,
-                "[pcr] the pipelines before play stopped at %zu of %zu: no pipeline made for %lld s, not waited for\n",
-                size_t(store.ahead_done.load()), store.ahead_total.load(),
-                (long long)(PRECOMPILE_STALL_NS / 1000000000));
-        return false;
-    }
-    return !store.pre_gave_up;
+    return store.ahead_done.load() < store.ahead_total.load() && !store.ahead_stop;
 }
 
 bool precompile_progress(int *done, int *total) {
@@ -1001,6 +812,35 @@ bool precompile_progress(int *done, int *total) {
     *done = int(store.ahead_done.load());
     *total = int(store.ahead_total.load());
     return true;
+}
+
+bool warm_ready(uint32_t samples, const ImageView &colour, const ImageView *depth) {
+    if (samples >= warm.warmed.size()) {
+        return true;
+    }
+    std::unique_lock<std::mutex> hold(warm.lock);
+    if (warm.warmed[samples] == warm.serial + 1) {
+        return true;
+    }
+    if (warm.running) {
+        return false;
+    }
+    std::vector<Kept> kept;
+    kept.reserve(warm.kept.size());
+    for (const auto &k : warm.kept) {
+        kept.push_back(k.second);
+    }
+    warm.running = true;
+    // (let go: a thread object left to the end of the program would stop it there; warm_stop waits for it instead)
+    std::thread(round, samples, std::move(kept), warm.passes, warm.programs, warm.extra, &colour, depth, warm.serial)
+        .detach();
+    return false;
+}
+
+void warm_stop() {
+    while (warm.running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 void store_open(Device &device, const char *cache_path) {
@@ -1025,8 +865,8 @@ void store_open(Device &device, const char *cache_path) {
     load_list();
     store.open = true;
     // (the hooks from here: the list is kept from the first pipeline drawn with; warm_watch sets them too)
-    Vulkan::kf4_on_compile = on_compile;
-    Vulkan::kf4_on_render_pass = on_render_pass;
+    Vulkan::holyland_on_compile = on_compile;
+    Vulkan::holyland_on_render_pass = on_render_pass;
     store.saver = std::thread(saver);
     if (warm.log || getenv("KF4_PC_PIPELINE_LOG")) {
         fprintf(stderr, "[pcr] pipeline cache %s: %s (%llu bytes), %zu pipelines listed to make ahead\n",
@@ -1069,6 +909,12 @@ void warm_print_counts() {
                 (unsigned long long)store.ahead_skipped.load(), double(store.ahead_ns.load()) / 1e6,
                 double(store.ahead_wall_ns.load()) / 1e6, (unsigned long long)store.saves);
     }
+    if (warm.rounds.load() == 0) {
+        return;
+    }
+    fprintf(stderr, "[stats] pc pipelines made ahead (MSAA's samples changed): %llu in %llu rounds, %.1f ms; %zu kept\n",
+            (unsigned long long)warm.made.load(), (unsigned long long)warm.rounds.load(), double(warm.ns.load()) / 1e6,
+            warm.kept.size());
 }
 
 } // namespace pcr

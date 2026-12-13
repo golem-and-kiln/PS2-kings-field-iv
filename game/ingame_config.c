@@ -730,7 +730,7 @@ u16 IngameConfig_PreKeyConf(u16 menu_buttons, s32 menu_input_enabled, s32 *butto
             if (action >= 0) {
                 if (clicked_clear) {
                     Sound_PlayMenu(2);
-                    port_controls_bind(action, bind_slot, BINDING_NONE);
+                    port_controls_bind(port_controls_layout(), action, bind_slot, BINDING_NONE);
                     port_settings_changed();
                 } else {
                     Sound_PlayMenu(0);
@@ -773,7 +773,7 @@ void IngameConfig_ResetDefaultKeys(void) {
     }
     saved_sens = port_controls_mouse_sensitivity();
     saved_inv = port_controls_mouse_invert();
-    port_controls_reset();
+    port_controls_reset(port_controls_layout());
     port_controls_set_mouse(saved_sens, saved_inv);
     port_settings_changed();
 }

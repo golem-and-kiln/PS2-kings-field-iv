@@ -33,8 +33,6 @@ void port_debug_set_message(const char *fmt, ...)
 #endif
     ;
 void port_debug_write_state_dump(void); /* the game's thread, at a vblank */
-/* F10's JSON into an open file (a problem report's game_state.json); the game's thread */
-void port_debug_write_state(FILE *file);
 void port_debug_write_audio_tail(void);
 /* The captures folder, and what the last request did (for the overlay and stderr) */
 const char *port_debug_folder(void);
@@ -51,7 +49,7 @@ void port_debug_init(const char *gs_capture_at);
 /* 1 if a GS capture is asked for at a vblank (--gs-capture-at, KF4_DEBUG_AT's gs@): a --headless
    run then draws, as for --dump-frames, or there would be nothing to capture */
 int port_debug_wants_gs(void);
-/* each port_event line (files read, movies, the saves), kept for F10's dump */
+/* each port_event line (files read, movies, the memory card), kept for F10's dump */
 void port_debug_note_event(uint64_t vblank, const char *fmt, va_list args);
 
 /* ---- The GS capture's hooks (port/platform/gs.c, vif1.c), on the DMA controller's thread --------

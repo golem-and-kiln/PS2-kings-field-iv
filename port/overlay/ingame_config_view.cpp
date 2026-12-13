@@ -6,7 +6,7 @@
 // - On System -> Option (Menu_UpdateOptions): draws 3 extra selectable rows below row 6 (Menu Backdrop)
 //   for Mouse Mode (ON/OFF), Mouse Sensitivity (0.25x..4.00x), and Run Speed (0.50x..4.00x), operable
 //   with Up/Down + Left/Right/Cross or by clicking with the mouse.
-#include <SDL3/SDL.h>
+#include <SDL.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -199,6 +199,7 @@ void draw_keyconf(ImDrawList *dl, const Frame &f) {
     if (alpha <= 0.01f || m.button_prompt != 0)
         return;
 
+    int layout = port_controls_layout();
     int listen_action = -1, listen_slot = -1;
     bool is_listening = port_controls_listening(&listen_action, &listen_slot) != 0;
     int max_scroll = PORT_KEYCONF_TOTAL - PORT_KEYCONF_VISIBLE;
@@ -264,7 +265,7 @@ void draw_keyconf(ImDrawList *dl, const Frame &f) {
         {
             char name[64] = "-";
             if (action >= 0) {
-                port_controls_binding_label(port_controls_binding(action, 0), name, sizeof(name));
+                port_controls_binding_label(port_controls_binding(layout, action, 0), name, sizeof(name));
             }
             ImVec2 s0 = f.at(318.0f, y0 + 1.5f), s1 = f.at(438.0f, y1 - 1.5f);
             bool active0 = selected && (m.active_col == 0);
@@ -280,7 +281,7 @@ void draw_keyconf(ImDrawList *dl, const Frame &f) {
 
         // Column 1: Controller glyph (PlayStation or Xbox)
         {
-            int pad_b = (action >= 0) ? port_controls_binding(action, BINDING_PAD_SLOT) : BINDING_NONE;
+            int pad_b = (action >= 0) ? port_controls_binding(layout, action, BINDING_PAD_SLOT) : BINDING_NONE;
             ImVec2 s0 = f.at(446.0f, y0 + 1.5f), s1 = f.at(562.0f, y1 - 1.5f);
             bool active1 = selected && (m.active_col == 1);
             kf4_menu::draw_slot_socket(dl, s0, s1, f.sx, f.sy, alpha, pad_b != BINDING_NONE, false, active1);
@@ -514,12 +515,12 @@ extern "C" int ingame_config_view_event(const void *sdl_event) {
         return 0;
     }
 
-    if (event->type == SDL_EVENT_MOUSE_BUTTON_UP && event->button.button == SDL_BUTTON_LEFT) {
+    if (event->type == SDL_MOUSEBUTTONUP && event->button.button == SDL_BUTTON_LEFT) {
         dragging_sb = 0;
         return 0;
     }
 
-    if (event->type == SDL_EVENT_MOUSE_MOTION) {
+    if (event->type == SDL_MOUSEMOTION) {
         ev_moved = true;
         Frame f = mouse_frame();
         float mx = f.from_win_x((float)event->motion.x);
@@ -575,12 +576,12 @@ extern "C" int ingame_config_view_event(const void *sdl_event) {
         return 0;
     }
 
-    if (event->type == SDL_EVENT_MOUSE_WHEEL && (keyconf_up() || option_up()) && event->wheel.y != 0) {
-        float wx = 0.0f, wy = 0.0f;
+    if (event->type == SDL_MOUSEWHEEL && (keyconf_up() || option_up()) && event->wheel.y != 0) {
+        int wx = 0, wy = 0;
         SDL_GetMouseState(&wx, &wy);
         Frame f = mouse_frame();
-        float mx = f.from_win_x(wx);
-        float my = f.from_win_y(wy);
+        float mx = f.from_win_x((float)wx);
+        float my = f.from_win_y((float)wy);
         if (keyconf_up() && port_keyconf_menu.button_prompt == 0 && mx >= 60.0f && mx <= 594.0f && my >= 72.0f &&
             my <= 388.0f) {
             port_keyconf_request_scroll(event->wheel.y > 0 ? -1 : 1);
@@ -594,7 +595,7 @@ extern "C" int ingame_config_view_event(const void *sdl_event) {
         }
     }
 
-    if (event->type != SDL_EVENT_MOUSE_BUTTON_DOWN)
+    if (event->type != SDL_MOUSEBUTTONDOWN)
         return 0;
 
     if (event->button.button == SDL_BUTTON_LEFT)
@@ -707,18 +708,17 @@ extern "C" void ingame_config_view_poll_mouse(unsigned int *menu_buttons_io) {
         suppress_right_hold = false;
         return;
     }
-    float wx = 0.0f, wy = 0.0f;
-    SDL_MouseButtonFlags state = SDL_GetMouseState(&wx, &wy);
-    int iwx = (int)wx, iwy = (int)wy;
-    if (last_wx >= 0 && (iwx != last_wx || iwy != last_wy))
+    int wx = 0, wy = 0;
+    Uint32 state = SDL_GetMouseState(&wx, &wy);
+    if (last_wx >= 0 && (wx != last_wx || wy != last_wy))
         ev_moved = true;
-    last_wx = iwx;
-    last_wy = iwy;
+    last_wx = wx;
+    last_wy = wy;
     Frame f = mouse_frame();
-    float mx = f.from_win_x(wx);
-    float my = f.from_win_y(wy);
-    int left_held = (state & SDL_BUTTON_MASK(SDL_BUTTON_LEFT)) != 0 ? 1 : 0;
-    int right_held = (state & SDL_BUTTON_MASK(SDL_BUTTON_RIGHT)) != 0 ? 1 : 0;
+    float mx = f.from_win_x((float)wx);
+    float my = f.from_win_y((float)wy);
+    int left_held = (state & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0 ? 1 : 0;
+    int right_held = (state & SDL_BUTTON(SDL_BUTTON_RIGHT)) != 0 ? 1 : 0;
     if (!left_held)
         suppress_left_hold = false;
     if (!right_held)

@@ -3,7 +3,7 @@
 #include "kf4_menu_art.h"
 #include "kf4_item_icons.h"
 
-#include <SDL3/SDL.h>
+#include <SDL.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -767,30 +767,30 @@ void draw_pad_glyph(ImDrawList *dl, ImVec2 center, float h, int binding, bool pl
     };
 
     if (kind == BINDING_TRIGGER) {
-        bool left_trig = (code == SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+        bool left_trig = (code == SDL_CONTROLLER_AXIS_TRIGGERLEFT);
         const char *lbl = playstation ? (left_trig ? "L2" : "R2") : (left_trig ? "LT" : "RT");
         draw_pill(h * 1.85f, 4.5f, lbl, fg_default);
         return;
     }
 
     // D-pad beveled direction gems
-    if (code == SDL_GAMEPAD_BUTTON_DPAD_UP || code == SDL_GAMEPAD_BUTTON_DPAD_DOWN ||
-        code == SDL_GAMEPAD_BUTTON_DPAD_LEFT || code == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
+    if (code == SDL_CONTROLLER_BUTTON_DPAD_UP || code == SDL_CONTROLLER_BUTTON_DPAD_DOWN ||
+        code == SDL_CONTROLLER_BUTTON_DPAD_LEFT || code == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) {
         float r = h * 0.46f;
         ImVec2 pts[5];
-        if (code == SDL_GAMEPAD_BUTTON_DPAD_UP) {
+        if (code == SDL_CONTROLLER_BUTTON_DPAD_UP) {
             pts[0] = ImVec2(center.x, center.y - r);
             pts[1] = ImVec2(center.x + r * 0.78f, center.y - r * 0.12f);
             pts[2] = ImVec2(center.x + r * 0.78f, center.y + r * 0.84f);
             pts[3] = ImVec2(center.x - r * 0.78f, center.y + r * 0.84f);
             pts[4] = ImVec2(center.x - r * 0.78f, center.y - r * 0.12f);
-        } else if (code == SDL_GAMEPAD_BUTTON_DPAD_DOWN) {
+        } else if (code == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
             pts[0] = ImVec2(center.x, center.y + r);
             pts[1] = ImVec2(center.x - r * 0.78f, center.y + r * 0.12f);
             pts[2] = ImVec2(center.x - r * 0.78f, center.y - r * 0.84f);
             pts[3] = ImVec2(center.x + r * 0.78f, center.y - r * 0.84f);
             pts[4] = ImVec2(center.x + r * 0.78f, center.y + r * 0.12f);
-        } else if (code == SDL_GAMEPAD_BUTTON_DPAD_LEFT) {
+        } else if (code == SDL_CONTROLLER_BUTTON_DPAD_LEFT) {
             pts[0] = ImVec2(center.x - r, center.y);
             pts[1] = ImVec2(center.x - r * 0.12f, center.y - r * 0.78f);
             pts[2] = ImVec2(center.x + r * 0.84f, center.y - r * 0.78f);
@@ -813,8 +813,8 @@ void draw_pad_glyph(ImDrawList *dl, ImVec2 center, float h, int binding, bool pl
     }
 
     // Face buttons (medallions shared across Sony PS & Xbox styles)
-    if (code == SDL_GAMEPAD_BUTTON_SOUTH || code == SDL_GAMEPAD_BUTTON_EAST ||
-        code == SDL_GAMEPAD_BUTTON_WEST || code == SDL_GAMEPAD_BUTTON_NORTH) {
+    if (code == SDL_CONTROLLER_BUTTON_A || code == SDL_CONTROLLER_BUTTON_B ||
+        code == SDL_CONTROLLER_BUTTON_X || code == SDL_CONTROLLER_BUTTON_Y) {
         float r = h * 0.48f;
         dl->AddCircleFilled(ImVec2(center.x + 1.0f, center.y + 1.0f), r, col_shadow, 20);
         dl->AddCircleFilled(center, r, col_base, 20);
@@ -824,14 +824,14 @@ void draw_pad_glyph(ImDrawList *dl, ImVec2 center, float h, int binding, bool pl
         if (playstation) {
             float sr = r * 0.50f;
             float th = std::fmax(1.4f, h * 0.10f);
-            if (code == SDL_GAMEPAD_BUTTON_SOUTH) {
+            if (code == SDL_CONTROLLER_BUTTON_A) {
                 ImU32 c = pack_col(ImVec4(0.54f, 0.74f, 0.98f, 0.98f), alpha);
                 dl->AddLine(ImVec2(center.x - sr, center.y - sr), ImVec2(center.x + sr, center.y + sr), c, th);
                 dl->AddLine(ImVec2(center.x + sr, center.y - sr), ImVec2(center.x - sr, center.y + sr), c, th);
-            } else if (code == SDL_GAMEPAD_BUTTON_EAST) {
+            } else if (code == SDL_CONTROLLER_BUTTON_B) {
                 ImU32 c = pack_col(ImVec4(0.95f, 0.50f, 0.48f, 0.98f), alpha);
                 dl->AddCircle(center, sr * 1.02f, c, 18, th);
-            } else if (code == SDL_GAMEPAD_BUTTON_WEST) {
+            } else if (code == SDL_CONTROLLER_BUTTON_X) {
                 ImU32 c = pack_col(ImVec4(0.86f, 0.58f, 0.90f, 0.98f), alpha);
                 dl->AddRect(ImVec2(center.x - sr * 0.94f, center.y - sr * 0.94f),
                             ImVec2(center.x + sr * 0.94f, center.y + sr * 0.94f), c, 0.0f, 0, th);
@@ -844,13 +844,13 @@ void draw_pad_glyph(ImDrawList *dl, ImVec2 center, float h, int binding, bool pl
         } else {
             const char *lbl = "A";
             ImVec4 fc(0.48f, 0.86f, 0.54f, 0.98f);
-            if (code == SDL_GAMEPAD_BUTTON_EAST) {
+            if (code == SDL_CONTROLLER_BUTTON_B) {
                 lbl = "B";
                 fc = ImVec4(0.95f, 0.48f, 0.46f, 0.98f);
-            } else if (code == SDL_GAMEPAD_BUTTON_WEST) {
+            } else if (code == SDL_CONTROLLER_BUTTON_X) {
                 lbl = "X";
                 fc = ImVec4(0.50f, 0.74f, 0.98f, 0.98f);
-            } else if (code == SDL_GAMEPAD_BUTTON_NORTH) {
+            } else if (code == SDL_CONTROLLER_BUTTON_Y) {
                 lbl = "Y";
                 fc = ImVec4(0.96f, 0.82f, 0.42f, 0.98f);
             }
@@ -861,8 +861,8 @@ void draw_pad_glyph(ImDrawList *dl, ImVec2 center, float h, int binding, bool pl
     }
 
     // Stick clicks
-    if (code == SDL_GAMEPAD_BUTTON_LEFT_STICK || code == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
-        bool left_stick = (code == SDL_GAMEPAD_BUTTON_LEFT_STICK);
+    if (code == SDL_CONTROLLER_BUTTON_LEFTSTICK || code == SDL_CONTROLLER_BUTTON_RIGHTSTICK) {
+        bool left_stick = (code == SDL_CONTROLLER_BUTTON_LEFTSTICK);
         const char *lbl = playstation ? (left_stick ? "L3" : "R3") : (left_stick ? "LS" : "RS");
         float hw = h * 0.86f;
         float hh = h * 0.46f;
@@ -881,19 +881,19 @@ void draw_pad_glyph(ImDrawList *dl, ImVec2 center, float h, int binding, bool pl
     const char *lbl = "?";
     float w = h * 1.85f;
     float round = 3.0f;
-    if (code == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) {
+    if (code == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) {
         lbl = playstation ? "L1" : "LB";
-    } else if (code == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) {
+    } else if (code == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
         lbl = playstation ? "R1" : "RB";
-    } else if (code == SDL_GAMEPAD_BUTTON_START) {
+    } else if (code == SDL_CONTROLLER_BUTTON_START) {
         lbl = playstation ? "OPT" : "MENU";
         w = h * 2.35f;
         round = 4.0f;
-    } else if (code == SDL_GAMEPAD_BUTTON_BACK) {
+    } else if (code == SDL_CONTROLLER_BUTTON_BACK) {
         lbl = playstation ? "SHR" : "VIEW";
         w = h * 2.35f;
         round = 4.0f;
-    } else if (code == SDL_GAMEPAD_BUTTON_GUIDE) {
+    } else if (code == SDL_CONTROLLER_BUTTON_GUIDE) {
         lbl = playstation ? "PS" : "XB";
     }
     draw_pill(w, round, lbl, fg_default);

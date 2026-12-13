@@ -7,27 +7,17 @@ out at 170 Hz, where every spot kept up, and the smooth play plan took the GPU f
 parts are kept below as they were written and measured, each with its corrections marked; this top says where the
 whole stands.
 
-**2026-11-19: the PC renderer is to be replaced by a scene renderer** (`docs/plans/renderer-scene-not-gs.md`): it is
-fixed where broken but no longer sped up; its successor's design is `docs/plans/HANDOFF_scene_renderer_design.md`.
-
 **2026-11-07: the PC renderer is the only renderer.** The native GS (`port/gs/native/`: `native`, `modern`, `fast`,
 `both`, scene scale, FSR/DLSS) is removed; players get the PC renderer, and paraLLEl-GS stays as `--renderer gs` for
 developers to compare pictures against. Everything below that speaks of `fast` or the native GS is history. Still open
 from item 7 below: layer Z (`--native-layer-z`) only, which the PC renderer keeps but does not apply and the overlay
 does not offer: it has no layers fighting to fix, and its removal is proposed ("Colour high, the 2D mode and layer Z",
-below). Anisotropy, texture detail, the presenter's best scaling and sharpening, colour precision and
-the 2D mode are applied since 2026-11-11 (below) and offered again; MSAA and cut-out AA were too, until 2026-11-16, when
-they were removed for FXAA ("Anti-aliasing", next). The settings that change live go through
+below). Anisotropy, texture detail, the presenter's best scaling and sharpening, MSAA, cut-out AA, colour precision and
+the 2D mode are applied since 2026-11-11 (below) and offered again. The settings that change live go through
 `port/overlay/live_settings.c`, which `KF4_SET_AT=VBLANK:NAME=VALUE,...` drives for tests (e.g.
 `2400:native_widescreen=0`). Pictures are now
 judged against `--renderer gs` (paraLLEl-GS). The native GS's files that item 6 names (`gsn_nd_water.inc`,
 `gsn_nd_pass.inc`, `gsn_shaders.h`, ...) are in git at commit 67af1165.
-
-**2026-11-16: MSAA removed; FXAA in its place** ("Anti-aliasing (2026-11-16)" below). Every MSAA path is gone:
-`--native-msaa`, `--native-cutout-aa`, the multisampled surface images and their resolves and expands, the per-sample
-and multisampled shader variants (58 shaders to 39), the pipelines remade at a new sample count, the depth rule's
-per-sample interlock and the RDNA4 hang's guard in `draw_batch` (the hang needs a 2-sample target: "The RDNA4 hang"
-below). What is described below with MSAA is history.
 
 **2026-11-12: a kept walk's textures in a descriptor table** (issue #110, PERFORMANCE.md "a kept walk's CLUTs and
 textures bound once"). When a walk is handed out, its held textures go into one bindless table (set 2, `u_table` /
@@ -85,92 +75,6 @@ In the long runs exact Z cost far more than short runs showed: 063 2.364 against
 against 2.375. Drawing the GIF batches whose primitives each have one Z without exact Z (the depth is the same; 9,425
 batches at 063, pictures byte-identical) saved nothing measurable; kept out of the tree as a patch.
 
-**The RDNA4 hang (2026-11-16): what it needs.** Made on demand: a test switch that took the flat, no-Z-write GIF sprites
-off the depth rule (back to the plain exact Z programs, as before the rule) hung the card about 1-2 s after a teleport
-to 009 in 8 of about 20 real-window runs (owner's settings, Mesa 26.2.6, kernel 7.3), always at those same 128-wide
-blur sprites, or the barrier after them. One change at a time, 8 runs each (at that rate 8 clean runs by chance is
-about 1%):
-
-| that draw | runs | hangs |
-| --- | --- | --- |
-| as before the rule: exact Z (`gl_FragDepth`), GEQUAL test, MSAA 2 | ~20 | 8 |
-| the corners' depth clamped to the Z buffer's largest (was 256, past 1) | 6 | 1 |
-| `layout(depth_any)` for `depth_less` | 2 | 1 |
-| the depth surface made tall, never grown | 7 | 1 |
-| **no depth written by the shader** (the plain program, the corners' depth) | 8 | 0 |
-| **the depth test off** for that draw | 8 | 0 |
-| **MSAA 1** | 8 | 0 |
-| **the default: the depth rule (interlocked)** | 10 | 0 |
-
-So the card hangs on a draw whose fragment shader writes its depth, with the GPU's depth test on, into a 2-sample
-target, outside the interlock's critical section. HiZ was ruled out the day before (`RADV_DEBUG=nohiz` hung). Not ours
-to fix in the driver: neither Mesa 26.2.6's RADV nor radeonsi has a GFX12 workaround for it, and no report of it was
-found. Every hang with a post-mortem from 2026-11-15 came before the depth rule (#162), which takes those draws into
-its critical section: main has not hung since in these runs. `draw_batch` keeps every other draw at MSAA off that
-combination (ALWAYS without a Z write drawn with the test off, as the driver does anyway; a draw the rule would take
-without its copy of the depth, out of memory, drawn without the test). Not covered: `KF4_PC_DEPTH=exact` (developers'),
-and a GPU without the interlock, where exact Z falls back to the plain programs: if AMD's Windows driver has no
-`VK_EXT_fragment_shader_interlock`, RDNA4 there would draw that way at MSAA (untested). A change that takes draws off the
-rule (the flat 2D sprites, PC_OPTIMIZATION.md) must draw them without the shader's depth, as the plain program does.
-
-How the reproducer is run: apply `~/.cache/kf4hang/hang_repro_switches.patch` (not in the tree), then
-`KF4_PC_FLAT_HW=1 ~/.cache/kf4opt/run.sh LABEL 12 9:0` in a real window with the owner's settings, a few seconds
-between runs; Granite's post-mortems land in `~/.cache/kf4hang/pm/` (`GRANITE_VULKAN_POST_MORTEM=1`, set by run.sh).
-The other switches in the patch: `KF4_PC_FLAT_PLAIN` (the shader's depth not written), `KF4_PC_FLAT_NOZTEST` (the test
-off), `KF4_PC_FLAT_NOEARLY`, `KF4_PC_DEPTH_TALL`; MSAA 1 from a copy of the settings (`DATA=` for run.sh).
-
-**It is legitimate Vulkan.** Writing `gl_FragDepth` with the depth test on into a multisampled target is ordinary API
-use, and the validation layers (sync validation, GPU-AV) are clean on that path. A valid program must never hang the
-GPU: the fault is the driver's or the chip's, not the port's. What goes wrong inside is not known: that needs the
-waves' state at the hang (boot with `amdgpu.gpu_recovery=0` so the card stays stopped rather than reset, and read it
-with `umr`), or AMD. What the evidence fits:
-
-- When the shader writes the depth, the depth block cannot test before the shader runs (early Z); it tests the
-  shader's result after ("late Z"), and must still apply overlapping pixels in draw order. It holds the pixels shaded
-  but not yet tested, for the same places. Four whole-target sprites stacked on a target 128 GS pixels wide put very
-  many of them on the same few tiles at once, and 2 samples double what is held for each. A circular wait would fit:
-  the pixel launch waiting for the depth block to free room, the depth block waiting for exports from waves not
-  launched. The devcoredumps of 2026-11-15 fit it: the rasteriser, the pixel launch and the depth block busy, the
-  colour block idle, no texture reads, no fault. It hanging in some runs and not others fits a race.
-- Each change that stopped it takes away a part of that: the test off, the depth block orders nothing; the shader's
-  depth not written, early Z again; MSAA 1, half the state a pixel; the interlock, overlapping pixels held back before
-  the shader's critical section, so they never pile up at the depth block.
-- Other games seldom meet it: few use MSAA (TAA instead) and fewer write the depth in the shader at almost every draw.
-  The port does both, for the PS2's exact Z.
-
-Where the fault may lie, most likely first (none proven):
-
-1. **RADV programs the depth block wrongly for this case.** RDNA4 (GFX12) is new and its workarounds are still being
-   found (RADV's "HiZ/HiS is buggy and can cause random GPU hangs"; "GFX12 seems to require a dummy FS state otherwise
-   it might just hang"). One difference in exactly this area: radeonsi (Mesa's OpenGL) sets `DB_RENDER_CONTROL.OREO_MODE`
-   by whether the pixel shader exports Z (`si_emit_db_render_state`); RADV 26.2.6 never sets it (left 0). Whether that is
-   it is not known.
-2. **An erratum of the chip's late-Z ordering at MSAA.** Its neighbours have errata in the same place, each worked
-   around by Mesa: GFX11 hangs with blending at 1 sample (`has_export_conflict_bug`), Vega's interlock misses overlaps
-   at 8 samples (`has_pops_missed_overlap_bug`), GFX12's HiZ.
-3. **RDNA4's depth compression** with one depth written for both samples of a pixel. HiZ off (`RADV_DEBUG=nohiz`)
-   did not stop it, but HiZ is only part of the compression.
-
-Tests that would decide between them: the reproducer on AMD's own Vulkan driver (AMDVLK; installs beside RADV, picked
-with `AMD_VULKAN_ICD=AMDVLK`): no hang, RADV's (1 or 3); a hang, the chip's (2). And the depth images made with
-compression off (`VK_EXT_image_compression_control`, `VK_IMAGE_COMPRESSION_DISABLED_EXT`): no hang, 3. Either way it is
-worth a Mesa issue (gitlab.freedesktop.org/mesa/mesa) with the reproducer.
-
-**At MSAA 1.** 0 hangs in 8 runs of the reproducer; at MSAA 2's rate (about 4 in 10) 8 clean runs by chance is 1-2%.
-Every hang with a post-mortem was at MSAA 2 (the owner's setting); none is known at 1. So 1 is very likely clear, not
-proven: 20 more clean runs would make a hang at even a tenth of MSAA 2's rate unlikely. `draw_batch`'s guard acts only
-at MSAA above 1; at 1 the draws are as before.
-
-**MSAA's cost to the port, for a decision on keeping it** (the owner, 2026-11-16, considers removing it). Besides this
-hang it brings: a second image for every colour surface, filled from the first before it is drawn (`ensure_ms`,
-`expand`) and resolved before it is read (`resolve`, `copy_out`); per-sample shaders for the cut-outs (cut-out AA) and
-per-sample interlock for the depth rule; the depth rule's copy a layer a sample; about twice the memory for the
-surfaces at 4x (2026-11-13: the frame buffers' surface 342 MB with its two-sample image; each depth surface about
-140 MB); the GPU time of 2 samples at 4x (009 is fill bound there, measure-by-knock-out). At 4x scale the picture is
-already drawn at 6x4 the GS's and scaled down to the screen, which smooths edges much as MSAA does; what MSAA adds
-over that has not been measured (a picture compare at 4x, MSAA 1 against 2, would show it). With MSAA removed, the guard
-and the depth rule's sample variants go too.
-
 **2026-11-13: the surface copies' images kept** (`pcr_spares.h`). The copies kf4-pc makes of every surface each game
 frame for the pump were new images each time: about 600 MB made and let go a game frame at 4x, MSAA 2, colour high.
 The pump's canvas now hands the images it lets go back, and the next copies are made into them
@@ -182,112 +86,6 @@ samples, about 140 MB each), and there are three sets (kf4-pc's, the pump's, the
 holds 2.4 GB. Less needs fewer or smaller copies (only the rows of the buffer shown, or only the surfaces the walk
 draws on).
 
-## Known uploads: the textures named by where they come from (2026-12-03)
-
-The game sends most of its textures again every frame: each slot's texture table is a list of DMA REF tags to upload
-packets built once, when the table was loaded (decomp's `gfx/texture_table.c`). Until now the renderer was handed
-every byte of them each frame (2.6-7.7 MB: copied into kf4-pc's inbox, gathered by the GIF front end, then hashed and
-compared by the texture store to find the upload it already had).
-
-Now the DMA thread names them (`port/gs/shared/known_uploads.h`). An IMAGE tag whose data is whole in a feed read
-straight from EE RAM is a block, found by its EE address and size and compared byte for byte with the copy kept when
-it was first sent; a new block, or new bytes at a known place, is kept once under a new id in `KnownBlocks`, which the
-two threads share. The renderer's feed (only the renderer's: paraLLEl-GS, GS captures and frame_interp.c's replays
-still get the game's bytes) has the IMAGE tag replaced by one A+D write of the port's register 0x7A naming the block.
-The front end reads the block's bytes in its place and reports `image_upload_known`; the texture store makes the
-upload again from the chunk it kept for that block at that place (`TextureStore::upload_known`: nothing hashed or
-compared), or takes it as an ordinary upload. Blocks the DMA thread lets go (new bytes at their place, or past a
-128 MB cap, least recently named first) are forgotten through the same register, after the writes that named them.
-A named feed is smaller than the game's packets it stands for, so it carries their size too (`pcr_gif_named`): the
-shell counts a frame's stretch in the game's bytes, as frame_interp.c does, or no frame would be kept for its pictures
-between (the first build's fault: every picture between drawn without the frame, 959 a second, caught by the pace
-test). VIF1's DIRECT now hands its whole payload to gs.c at once, not 4 KB at a time, so that a texture's IMAGE data is
-whole in one feed. `KF4_KNOWN_UPLOADS=0` turns it off (to compare).
-
-- Exact: pictures byte for byte the same on and off (headless dumps at 009, 000, 099 and 056, widescreen, `--renderer
-  pc`; all 64 maps loaded one after another in one run: 64 of 64 the same; at 009 at `--frame-rate 240` with
-  `KF4_INTERP_DRAW_ALL=1`, the pictures between too: 32 of 32, the same frames kept, 794 of 795); `known_uploads_test` feeds the same
-  streams to two front ends, one through the naming, and wants the same events; `pcr_textures_test`'s
-  `known_uploads_same` wants the same VRAM and textures from `upload_known` as from `upload`. ASan, UBSan and TSan
-  runs clean.
-- What it names: at 009, 65,641 of 76,398 uploads in a 2,600-vblank run (4.1 GB the renderer was not sent), from
-  117 blocks (6 MB kept); over all 64 maps, 177,161 of 217,559 from 2,212 blocks, 6 of them met with new bytes at
-  their place, 256 let go at the cap.
-- Speed: no measurable change in pictures a second. `pace_test.py --frame-rate unlocked`, three runs each, alternated,
-  one build with `KF4_KNOWN_UPLOADS` 0 and 1: 009 162.6 off (156-173) against 174.6 on (172-179); 000 227.5 off
-  (213-244) against 212.2 on (201-228); both inside the runs' spread, and in opposite directions. Before it, the
-  upload path was about 5% of kf4-pc's time at 009, and what it takes away (the hash and compare, the gathering,
-  about 2-3%) is less than the noise; the store's ownership walk (`own`, about 2.7%) is still made for every upload.
-  What it does take away: 3 GB of 5 GB of packets the renderer is handed in a 3,000-vblank run at 009.
-
-## Screen shaders: the CRT look (2026-12-03)
-
-Display > CRT > Screen Shader (`display.screen_shader`, `--screen-shader`): the picture drawn into the window like a
-CRT TV shows it, in place of the Scaling Filter. Ported from Verdite1 (its `port/renderer/vulkan/shaders/screen*`):
-Scanlines, Timothy Lottes' CRT flat and curved (public domain) and Hyllian's CRT (MIT, two passes, notice kept in
-`port/platform/shaders/hyllian.glsl`), with Hyllian's phosphor mask, curvature, scanline strength and brightness as
-settings shown with it. Verdite1's Sharp bilinear and LCD were left out.
-
-- The Vulkan presenter draws it (`port/platform/present_vk_screen.cpp`), in its render pass, from the PC renderer's
-  picture at its own size (`GsnScanout::image_view`); the renderer is told not to scale while a shader is on. The SDL
-  presenter has none. Menus and the overlay draw over it untouched.
-- The grid (`port_screen_grid`, tested by `screen_shader_test`): the game's 448 lines are 448 beams where the
-  letterbox has 3 window pixels a line (1344 high or more), else 224 beams of two lines averaged, so the gaps show.
-- A shader is a table entry in `port/include/port/screen_shader.h` and one in `present_vk_screen.cpp`'s `STAGES`;
-  `tools/screen_shaders.sh` compiles them into the committed `port/platform/shaders/screen_spirv.h`.
-- Cost (RX 9070 XT, 2560 x 1440, 009:0, the presenter's own GPU time, `KF4_PRESENT_TIME=1`): off 0.054 ms a
-  picture (a copy of the renderer's scaled picture; the renderer's scaling is not counted there), Scanlines 0.067,
-  CRT and Curved CRT 0.24, Hyllian 0.12.
-
-## The retro look (2026-12-07)
-
-Display > Screen > Screen Shader: **Retro** (`display.screen_shader`: "retro"), the picture as a smaller, shallower
-screen shows it, every part a setting: `retro_pixels` (game pixels a block), `retro_bits` (a colour channel),
-`retro_dither` (Bayer 2 x 2, 4 x 4, 8 x 8, or a hash) and `retro_dither_amount`, `retro_gray`, `retro_tint` (none,
-sepia, green, amber, cold, purple, blue, red, pink), and contrast, gamma, colour, scanlines, curvature, vignette and
-brightness. The player menu's Preset row sets all of it at once: CRT, VHS, Queen's Domain, PS1, Game Boy, Amber
-Terminal, 1-Bit. The tape's faults are `retro_vhs_*`: the colour apart at the edges, the slow wave that sways the
-picture, the dashes of a worn tape and the cut that keeps the bright ones, the picture's rare slip, and the bars at
-the top and bottom. The dashes, the wave and the slip move with `retro_time`, a wall clock from the presenter, so a
-paused game still looks taped.
-
-- `port/platform/shaders/screen_retro.frag` (`tools/screen_shaders.sh`), drawn like the others: the picture at its
-  own size, the game's grid for its blocks and beams, the letterbox for everything else.
-- The push constants grew from 44 to 124 bytes (`screen.glsl`): Vulkan guarantees only 128, so a further part of the
-  look needs a uniform buffer rather than another push constant.
-- The tape's faults follow Retro Look Pro's `VHS_RetroLook`: `frac(y + _OffsetPosY)` for the slip, `cos((y + cos(t /
-  4)) * 100) / _OffsetDistortion` for the wave, `_OffsetColor * distance(uv, 0.5) * 2` for the colour, the noise
-  texture divided into the picture (`col2 / col`) and cut at `_TexCut`, and `_Stripes` for the bars. The noise is
-  worked out per pixel (two octaves of value noise, thresholded to sparse dashes) instead of a texture, so the shader
-  needs nothing but the picture.
-- Queen's Domain's look is what its pictures show: 2 window pixels a block at 1080p. A 4:3 picture fills 1080p at
-  2.4 window pixels a game pixel, so Retro is a little coarser there; at 900p it is 2.
-
-## Drivers without synchronization2 (2026-11-22)
-
-Granite makes no device without `VK_KHR_synchronization2` (Vulkan 1.3's core; an extension before it): "KHR_synchronization2
-is not supported. This is a hard requirement for Granite." A player's driver had Vulkan 1.2.170 (early 2021) and
-stopped there. The game now builds Khronos's synchronization2 layer (`third_party/vk-sync2-layer`,
-`cmake/vk_sync2_layer.cmake`) into `vk_layers/` beside `kf4`, and the launcher keeps that folder in a build.
-
-- At start, before any thread (`port_gs_find_vulkan_layers`, `pcr::sync2::let_loader_find_layer`), the game adds
-  `vk_layers/` to the loader's layer folders: `VK_ADD_LAYER_PATH` from loader 1.3.207 on. An older loader has only
-  `VK_LAYER_PATH`, which replaces the system's explicit layer folders (no validation layer on such a loader).
-- `make_instance` (pcr.cpp) makes Granite's instance as before, then asks each GPU. When one is below 1.3 as the instance
-  uses it and has no `VK_KHR_synchronization2`, the instance is made again with the layer
-  (`[pcr] VK_KHR_synchronization2 from VK_LAYER_KHRONOS_synchronization2`). Without the layer it says so, and Granite
-  stops as before.
-- On a driver with the extension, nothing changes: the layer is never enabled.
-- Granite falls back to the extension's `...KHR` functions when the core ones are missing (`PROMOTE_CALL`), and those
-  are the layer's.
-- Checked on RADV, 2026-11-22, by making Granite take Vulkan 1.2 and the KHR functions (temporary edits, not kept)
-  with `VK_SYNCHRONIZATION2_FORCE_ENABLE=1`. The layer then did the barriers and submits, and pictures 400, 900
-  and 1490 of `tests/newgame.pad` were byte for byte the same as without it. A run in a window, through 009, was fine too.
-  The same on the player's loader, Vulkan-Loader v1.2.170 built from source (`LD_LIBRARY_PATH`): the layer found through
-  `VK_LAYER_PATH`, its manifest taken, the same pictures.
-  Not yet run on a real Vulkan 1.2 driver, or on Windows (the DLL builds, with the loader's entry points).
-- Only the PC and scene renderers' instance; paraLLEl-GS (`--renderer gs`) still needs a driver with the extension.
-
 ## The reflection cut at the water (2026-11-14; `--reflection-clip`)
 
 A zombie standing in a pond had its feet in the water's reflection, sticking up behind its legs. The PS2 does the
@@ -296,7 +94,7 @@ same, and paraLLEl-GS shows it: GameLoop_SetCameraMatrices' mode 1 mirrors the w
 water (the feet, the pond's floor) is mirrored to above it, into the 256 x 256 reflection the water then reads by the
 place on the screen; the parts of it over the water show through behind the real legs. Now, by default, the native
 draws of a mirror camera are cut at the water's plane; `--reflection-clip off` (settings.json `display.reflection_clip`,
-the player menu's Graphics tab, live) is the PS2's picture.
+the overlay's Display page, live) is the PS2's picture.
 
 - **The plane.** `vu1_mirror_plane` (port/render/vu1_record.cpp) takes a camera of mode 1 (the reflection of maps 008,
   009 and 014, and map 041's mirror drawn into the frame) and works out the water's height from its own matrices
@@ -395,120 +193,7 @@ computes its triangle's other two corners' moves for the drop test (a per-vertex
 both). The kept frame's copy (0xF2) resolves the whole two-buffer surface with MSAA; copying only what the pictures between read
 would halve it (not checked which rows those are).
 
-## Anti-aliasing (2026-11-16)
-
-The owner's decision: MSAA had been a ball and chain on the port (a second image for every colour surface, resolves
-and expands around every read and write, per-sample shaders and interlock, pipelines remade at each count, about
-twice the surfaces' memory, and the RDNA4 hang, which needed a multisampled target), so it was removed whole, and for
-now a simple FXAA stands in. DLAA-like methods (FSR 4, DLSS's DLAA) may follow.
-
-- **Where it runs** (`pcr_antialias.h`, `PictureOut::draw_picture` in `pcr.cpp`): on the picture at the renderer's
-  resolution, right after the canvas's surface is copied into it and before anything reads it (the scaling to the
-  window, the scanout ring, a read-back, `--dump-frames`). One pass for each thread that makes pictures (kf4-pc's and
-  the pump's), so the pictures between have it too. At 4x the picture is 2560 x 1792 (more with native widescreen)
-  before it is scaled down to the window, so FXAA's softening is shrunk with it.
-- **FXAA** (`shaders/pcr_fxaa.frag`): the "quality" form of Lottes' method, written from its description: luma from
-  the colours as shown; no edge under a contrast of 1/24 or 1/8 of the brightest around; the edge's direction and
-  side; 12 steps along it each way (1 pixel, then up to 8); the read moved across by the nearer end's distance, or by
-  the 3 x 3 contrast for a thin feature (0.75). The picture is copied (`Fxaa::copy_`, kept while its size stays) and
-  drawn over whole from the copy, bilinear. It covers everything in the picture, so the 2D (text, the HUD) is
-  softened a little too.
-- **SMAA 1x** (2026-11-16, `PORT_AA_SMAA`, `shaders/pcr_smaa.h` and `pcr_smaa_edges/weights/blend.frag`): the
-  reference implementation (`third_party/smaa/`, iryoku/smaa at 71c806a, MIT: `SMAA.hlsl` compiled as GLSL, and its
-  AreaTex and SearchTex, uploaded once per thread) at its HIGH preset, luma edges. Three passes over the whole picture
-  with `pcr_present.vert`'s triangle (SMAA's vertex functions called in the fragment stage): a copy of the picture;
-  edges into an RG8 target and weights into an RGBA8 one, both cleared each picture; the blend reads the copy and the
-  weights and writes the picture. SMAA's stencil (weights only where there are edges) is left out until measured. At
-  4x it changed about 3,500 of 4.6 million pixels at 009 by more than 8 levels, smoothing the stair-steps of the
-  fire's and the timbers' edges; on the HUD's orb and 063's torch it keeps more of the texture than FXAA, and at 2x it
-  smooths diagonals FXAA leaves stepped (crops: `~/.cache/kf4smaa/`). GPU time at the owner's settings (009, real
-  window, the run.sh "picture" figure): off 0.026 ms, FXAA 0.125, SMAA 0.198 a picture, so about 0.10 and 0.17 ms
-  of their own; GPU memory about 70 and 210 MB more than off. The default stays FXAA until the owner has seen both.
-- **SMAA T2x** (`PORT_AA_SMAA_T2X`, `"smaa_t2x"`; `SmaaT2x`): the 3D drawn with T2x's two jitters in turn; each
-  picture's SMAA with that jitter's subsample indices, the motion blended with it and its length in alpha
-  (`pcr_smaa_blend_t2x.frag`, SMAA_REPROJECTION), kept as the history; the picture the resolve of it and the previous
-  one reprojected (`pcr_smaa_resolve.frag`: SMAAResolve's velocity weighting, and the previous colour held within this
-  picture's 3 x 3). The hold is there because the motion is the cameras' alone: the HUD and the fire carry the world's
-  motion in both pictures, so the weighting does not reject them; without it the HUD would take in the world under it
-  while turning. Two pictures, no history of histories: nothing trails more than one picture. Turning at 009 and 063
-  (120 a second, 4x) next to SMAA 1x: the stair-steps and crawl of the plank's edges and the torch stand's legs
-  smoother, no ghost seen, the textures as sharp; the HUD's orb a little softer. Cost at the owner's settings at 009:
-  0.47 ms a picture (the run.sh "picture" figure, against 0.026 with none: the depth's copy, the motion, SMAA, the
-  resolve), and about 12% fewer pictures than SMAA 1x unlocked (16,265 against 18,400 in the same 52 s). Not checked
-  yet: a fight (moving creatures have the cameras' motion, not their own: the hold is all that keeps them from
-  ghosting), under water. Cheaper next: the depth copied from the depth rule's R32F copy (one copy, not two through a
-  buffer).
-- **Settings**: `settings.json`'s display `"antialias": "off" | "fxaa" | "smaa"` (FXAA in a new or older settings file;
-  the old `native_msaa` and `native_cutout_aa` are left, not written again), `--antialias off|fxaa|smaa` (off without a
-  settings file: headless and scripted runs, so their pictures are as drawn), the overlay's Display, Picture
-  "Anti-aliasing" (live), `KF4_SET_AT=VBLANK:antialias=N`, `kf4-gsreplay --antialias`.
-- **A new method** is one entry in `port/include/port/antialias.h`'s table (its number, its name and its label: the
-  settings, the command line and the overlay take it from there) and one implementation of `pcr::AntiAliasMethod`,
-  made by `AntiAliasing::method_for`. A method of one picture uses `AntiAliasFrame::picture` alone; a temporal one
-  names its jitter (`AntiAliasMethod::jitter`) and gets the inputs below.
-
-### Temporal inputs (2026-11-16)
-
-What SMAA T2x, DLAA and FSR 4 need beside the picture, made by the renderer and handed to a method as
-`pcr::AntiAliasFrame` (`pcr_antialias.h`): the depth, the motion to the previous picture, the previous picture's
-history, the jitter. None of it is made unless a temporal method or a debug view is on (`AntiAliasHistory::wanted`):
-with FXAA, SMAA 1x or none, the pictures are byte for byte what they were (checked at 009, 4x, after the jitter's
-shader change and again on the session's last code).
-
-- **One history, in the order pictures are made** (B1). Two threads make pictures, each with its own canvas and
-  `AntiAliasing`; the history is one `AntiAliasHistory`, shared and locked, written by whichever thread makes the
-  picture. Pictures are made in the order they are handed out once kf4-pc, before making its own picture, waits for
-  the pump to finish the pictures before it (`Renderer::take_picture`; only while the history is wanted). Both threads
-  submit to the one queue, so the GPU sees them in that order too. A picture made but left out as too late is still
-  in the history: the motion is to the previous picture made, at its own time, which is what reprojection needs.
-  Chosen over handing images to the pump (option a) because it needs no images to travel; its cost (kf4-pc waiting
-  for the pump) is not measured yet.
-- **The jitter** (B2, `pcr_jitter.h`, unit test `pcr_jitter_test`): one table of sequences (none, SMAA T2x's two,
-  Halton (2, 3) of 8). The draw's offset is the push constants' last word (`PrimPush::jitter`, packSnorm2x16, in the
-  target's pixels), added in `gs_to_clip` / `gs_to_clip_h`; 0 is no move, exactly. Jittered: the 3D, draws with a depth
-  test that are native or GIF triangles and lines not read by UV, into the frame's buffers (the pages the last two
-  pictures showed). Not the 2D: the game's HUD tests Z too (a depth test alone jittered it, seen in the jitter view),
-  but it draws sprites read by UV. The exact Z is not moved (pcr_exact_z.h takes it at the pixel's own point), so the
-  depth stays the GS's. A drawing (a picture between's, or a game frame's from one frame handed over by frame_interp.c
-  to the next) has one offset. The pictures between step the sequence (`next_drawing`); a game frame's drawing takes
-  the offset in step without stepping it (`drawing_in_step`), or the frame's between two pictures between gave those
-  two the same of T2x's two. `KF4_AA_JITTER=t2x|halton8` draws with one whatever the method. Checked with the camera
-  still (009, jitter view): the wall's difference from the previous picture 16.3 against 2.65 without the jitter, the
-  HUD's black.
-- **The depth** (B3, `Canvas::scanout_depth`): the shown rectangle of the Z buffer the buffer's 3D was last drawn
-  with, copied through a buffer into an R32F image: the GS's Z times 1/2^24 (1/2^32 for a 32-bit Z), larger nearer.
-  Only with D32 depth (not D24), unscaled pictures, not a field. The game's two frame buffers share one Z buffer, so
-  the depth is given only while that Z buffer was last drawn for the buffer shown: for the pictures between (drawn
-  into the shown buffer) it is; for a vblank's own picture of the game's frame it is not (the next frame has cleared
-  it). Saving the frame's depth as its drawing ends would give it there too: not done.
-- **The motion** (B4, first stage: from the cameras, `shaders/pcr_aa_motion.frag`): each pixel's depth and the
-  picture's camera give its place in the world, the previous picture's camera where it was then. The GS's projection
-  is X = sx x / z + cx, Y = sy y / z + cy, Z = cz + az / z; the world's az now travels with each picture between
-  (`GsnInterpPicture::screen`) and each frame (`GsnInterpFrame::mid1`, `world_az`: the frame's own camera, for the
-  vblank's pictures). Right for the static world; wrong for moving models, the 2D, the fire and the haze (no vectors
-  of their own; a reactive mask's work). Program 0x700's glows have their own Z scale but write no Z, so the depth
-  under them is the world's. Each colour surface is stamped with the drawing whose 3D last drew into it
-  (`Canvas::begin_drawing`), and the picture looks up that drawing's camera and jitter (`PictureOut::facts_of`): a
-  thread's last drawing was the wrong unit (the vblank's picture of the game's frame got the camera of the picture
-  between before it, and the motion came out twice the real shift, 30 pixels against 15.7 measured).
-- **History and reset** (B5): reset on the first picture, a size change, a picture or its previous one with no camera
-  or place, a gap of more than one game frame, a quick load or teleport (`port_gs_interp_cut_reset` calls
-  `pcr_antialias_cut`) and a state load (`Intake::forget`). Menus and map loads are not told apart yet.
-- **A picture with no camera or place** (a vblank's own picture of the game's frame in a vblank scheduled apart, as a
-  `--dump-frames` vblank is) is shown with no history and leaves the history as it was: the next picture is compared
-  with the last one whose camera was known (the frame gap check still resets after a pause).
-- **Debug views** (B6): `KF4_AA_DEBUG=depth|motion|reproject|jitter` over every picture (`shaders/pcr_aa_debug.frag`;
-  motion's full step 64 pixels); `KF4_AA_TRACE=1` prints what each picture had and its camera. Proven at 009, turning
-  (`lx=255` from vblank 2280, 120 a second, `KF4_INTERP_DRAW_ALL=1`, pad file `~/.cache/kf4smaa/turn.pad`):
-  - depth right in the pictures between (the barrel, the timbers nearer);
-  - motion 32.4 pixels at the fence over a vblank, where the pictures themselves moved 15.7 over half a vblank;
-  - reprojection: the static world black at 4 times the difference; bright only where expected: the fire, the HUD,
-    the thin outlines of the timbers' edges, and the strip coming into view at the side.
-- **Not yet**: per-vertex motion for moving models (the pictures between's moves taken at the previous picture's time
-  too); the depth of a vblank's own picture (save the frame's depth as its drawing ends); a reactive mask for the fire
-  and the haze; menus and map loads as resets; a fight and under water pictured.
-
-## MSAA and cut-out AA (2026-11-11; removed 2026-11-16)
+## MSAA and cut-out AA (2026-11-11)
 
 `--native-msaa` and `--native-cutout-aa` (settings.json's `native_msaa`, `native_cutout_aa`) are applied, live from
 a vblank, and the overlay offers them again (Display, Picture). Built the GPU's way, not as the native GS had them:
@@ -664,8 +349,7 @@ on the GS, and the depth test's GEQUAL lets the later draw win: no Z added to an
   half, one loses along a thin line (at 1x the GS has the same, as single pixels).
 - Read at the pixel's middle even in the shaders run once a sample (the cut-outs' SSAA): read at each sample, a
   sample's Z rounded apart from the pixel's Z that other draws gave it, and the moss over a cut-out lost there.
-- Any GPU with `depthClamp` (every desktop one; the plane's integers are 32-bit words since 2026-12-05, no `shaderInt64`);
-  without it, or with `KF4_PC_EXACT_Z=0`, the GPU's interpolated depth
+- Any GPU with `depthClamp` and `shaderInt64` (every desktop one); without them, or with `KF4_PC_EXACT_Z=0`, the GPU's interpolated depth
   (decals lose to their surface here and there), and the log says so. The first version (same day) read the corners'
   Z with the barycentric extension (`pervertexEXT`), which older GPUs (NVIDIA before Turing, AMD before RDNA2, older
   Intel) lack. The shared Z gives the same pictures (map 063 walk at the owner's settings: 903 pixels over 157
@@ -676,8 +360,7 @@ on the GS, and the depth test's GEQUAL lets the later draw win: no Z added to an
   coinciding surfaces won turned with the camera. At map 063 (the owner's quick save 2) two map records both hold a
   see-through wall where they meet, and patches of it lit about 1.45 times as bright at one angle and not the next.
   Now each triangle's plane through its three corners as the GS gets them (12.4 X and Y in the target, Z with a
-  moved corner's fraction in 256ths) is worked out once, in 64- and 128-bit integers made of 32-bit words
-  (`port/render/shaders/plane_z.h`'s `PzInt` and `PzWide`,
+  moved corner's fraction in 256ths) is worked out once, in 64- and 128-bit integers (`port/render/shaders/plane_z.h`,
   tested against 128-bit C in `tests/plane_z_test.cpp`), as three fixed-point numbers of the plane alone: its Z at the
   target's pixel (0, 0) and its steps a pixel across and down, each the exact value rounded to 2^-26 of a Z. The
   fragment stage adds them up at its pixel in 32-bit words and rounds half to even (`pz_pixels_z`, within 2^-12 of a
@@ -691,86 +374,8 @@ on the GS, and the depth test's GEQUAL lets the later draw win: no Z added to an
   draw's provoking vertex, in a vertex shader that already spilled, about 10% longer, 2.44-2.52 ms.) The canvas's
   `Vertex` carries the other two corners (`other_xy`, `other_z`, `other_kick`: moved with the vertex in a picture
   between), and a triangle past the Z buffer's largest is no longer cut at it with exact Z (each pixel is clamped).
-  A triangle turned far past the screen in a picture between
+  Needs `shaderInt64` as well as `depthClamp`; a triangle turned far past the screen in a picture between
   (`PCR_PLANE_MOST`), or drawn from the eye's space (`whole_triangle.h`), keeps the interpolated Z.
-- **The fine part and decals (2026-11-15).** Below the whole Z the depth keeps up to 8 bits of the plane's fraction
-  (`plane_z.h`'s `pz_fine_bits`), so that two surfaces a fraction of a Z apart, which the GS rounds to one Z far from
-  the eye, are drawn in their order (map 000's rope ladder: the PS2 shows the strips fighting too). A decal
-  (`is_decal`: blended, GEQUAL, its blend showing what is under it) is tested with the top fine part of its whole Z, so
-  that it ties with the surface under it as on the GS. Written as its depth, that top part made a later draw of the same
-  whole Z lose to it where the GS lets the later draw win: at map 063 a see-through mesh (some of its vertices' alpha
-  below 0x80, so a decal) and the rock drawn after it on the same plane, and the sky showed through a hole in the rock
-  (the owner's F8 of 2026-11-15). Now a decal's passes that write Z mark the pixels they win in the stencil's
-  `decal_won` bit, and `settle_decal_depth` then draws the batch twice more with no colour: the depth reset to the
-  farthest where the bit is set (and the bit cleared), then each of those passes again with the decal's own fine part,
-  GEQUAL, so that the pixel ends with the depth of the fragment that won. Needs the stencil (`stencil_on_`); a decal
-  with DATE by the stencil keeps the top part. Such a batch is not drawn in a kept walk's run. `KF4_PC_DECAL_SETTLE=0`
-  writes the top part, to compare; the stats line counts the decals settled. The seed's pipelines that test Z GEQUAL
-  are made before play with the decal's states too (`pcr_pipelines.cpp`'s `decal_states`). Cost: at 063 (about 40% of
-  the batches decals) 4.28 ms of GPU a picture against 3.99 at the owner's settings; the whole-game tour (760 views
-  at 1x) changed 3 views, each nearer paraLLEl-GS, none further.
-  **2026-11-19: no stencil clear a decal.** The stencil was cleared over each decal's rectangle before its passes; now
-  it is cleared with the depth (`clear_depth_image` and a clear drawn as a rectangle) and kept zero by the reset, which
-  clears every bit the passes set. Knocked out one at a time at 009 (4x, `profile.py`): that clear 2.71 ms of GPU a
-  picture, the reset 1.45, the passes again 1.77, the marking nothing. Now 009 6.98 ms against 9.72 (the rule 4.65), 063
-  4.49-4.51 against 4.66-4.75 (the rule 3.46-3.77); the 063 walk's 64 pictures at 4x and the whole-game tour the same
-  byte for byte (map 039 aside, which varies run to run), with and without the rule. The reset as a stencil-tested
-  rectangle over the decal's instead of the decal again was slower: 009 16.1 ms, the rectangles' pixels far more than
-  the decals'.
-  **2026-11-19: native 280's decals given their depth first** (`decal_depth_first`, `depth_first_program`): each pass
-  that writes Z drawn first with no colour and the decal's own fine part, then the passes tested with the top part and
-  writing no depth; no stencil, no reset, two draws a pass, not three. 009 (its fire: about 1,900 decals of 280's a
-  picture) 5.65 ms against 7.06 (the rule 4.65); 063 unchanged, about 4.5. Pictures: the whole-game tour at 1x and 32
-  frames of 009's fire at 4x within 4 levels of the settle's at every pixel. Not for every program: where a decal
-  overlaps itself its farther part is no longer drawn under its nearer, and 34 tour views moved further from
-  paraLLEl-GS (map 013's blended tree thinner, 097's crate washed out), for 009 5.56 ms.
-- **The depth rule (2026-11-15).** One test for every draw that tests Z GEQUAL or GREATER, in the fragment shader
-  (`pcr_prim.h`'s `pcr_depth_rule`): no decals singled out, nothing drawn twice. Each fragment has its Z with the
-  fraction, not rounded (`pcr_full_depth`: the plane's, `plane_z.h`'s `pz_pixels_depth`), and a tolerance, the GS's
-  own rounding of it (`pcr_plane_depth`): its corners are on the GS's grid of 1/16 of a pixel, so up to 1/32 of a GS
-  pixel from where the game put them, which moves the plane by its steps across and down times that, and their Z by
-  half of 1/256. Against the depth drawn at each sample: within twice the tolerance (and the float's own step, 2^-23 of
-  the depth) it is a tie, which the GS's test decides (GEQUAL: the later draw wins; GREATER: it fails); else the nearer
-  wins. Two meshes of one surface, however cut into triangles, are within it of each other (`plane_z_test`'s two
-  meshes); two surfaces a fraction of a Z apart (map 000's rope ladder on its log) are not, and sort by their Z where
-  the GS's whole Z fights. Written: the fragment's Z, or where a tie passed the depth there if that is nearer, so that
-  the GPU's own test (GEQUAL or GREATER, as the GS's: the pipelines are unchanged) passes it too; never past the
-  corners' bound (`depth_less`, so the GPU's early tests still reject), and a sample whose tie would need more fails
-  (a steep surface's tie more than the bound's margin away). Every exact Z draw then writes its full Z
-  (`PCR_F_FULL_DEPTH`), decals with no top fine part, and `settle_decal_depth` is off.
-  - The shader needs the depth drawn so far, in draw order. The GPU's depth attachment can't be read so on the
-    owner's RX 9070 XT (RADV) or NVIDIA: neither has `rasterizationOrderDepthAttachmentAccess` (only llvmpipe and
-    some mobile GPUs do; a version that read it as an input attachment was built and dropped the same day). Both have
-    `fragmentShaderPixelInterlock` (`VK_EXT_fragment_shader_interlock`, `cmake/granite_interlock.cmake`), so each
-    depth surface keeps its own copy of the depth (`Surface::zcopy`: R32F, a layer a sample), read and written in the
-    shader's critical section at the end of `main`, after every other discard (the `_dr`/`_drm` shaders). The copy is
-    kept what the depth attachment is: made, grown, copied for the pump, made again at a new scale or MSAA and cleared
-    with it (`clear_depth_image`); a clear drawn as a rectangle clears it in the pass (`clear_depth_copy`,
-    `pcr_zclear.frag`, in the critical section too); a draw that tests ALWAYS and writes Z is the rule's too
-    (`PCR_F_ZALWAYS`); and DATE by the stencil marks where it fails in the copy's sign bit (`pcr_date.frag`'s
-    `PCR_DATE_MARK`; `PCR_F_DATE_CLEARS` where a pass clears the stencil), so that the shader fails what the stencil
-    does. The shader passes a sample only where the GPU's own test will.
-  - Without interlock (or `KF4_PC_DEPTH=exact`): exact Z with decals settled, as above. `KF4_PC_DEPTH=gpu`: the GPU's
-    interpolated depth. The log says which.
-  - Pipelines: the rule's programs are roles 26-65 (single-sampled, then multisampled, each with its twin at the
-    other count: `WarmProgram::other`), the copy's clear 66 and DATE's marking set-up 67; the seed's GEQUAL, GREATER
-    (and with the copy ALWAYS-writing) records are made with the rule's program in their place
-    (`pcr_pipelines.cpp`'s `rule_record`, `zclear_record`).
-  - Measured (RX 9070 XT, RADV, the copy; `profile.py` at the pace settings, 4x, alternated): 063 4.09-4.10 ms of GPU
-    a picture against 4.02-4.03 with exact Z before the settle and 4.60 with it; 009 4.42-4.48 against 4.45-4.50 and
-    9.83-9.84 (the settle more than doubled 009). The owner's 063 hole is drawn (crop against paraLLEl-GS: mean 0.89,
-    no pixel over 40; 9.91 and 726 pixels without the settle). Its extra cost against exact Z at 063 is the opaque
-    world draws (no longer tested before their shader) and a full-screen sprite that tests ALWAYS and writes Z (its
-    copy written in order), about 0.18 ms, less the 2D draws' 0.06. Whole-game tour at 1x (760 views): no view
-    further from paraLLEl-GS than with the settle or without it by more than 0.05% of its pixels; the few views that
-    differ at all differ by 30-50 pixels either way (024's lava edge far off, where the GS's whole Z fights); 028's
-    puddle is right, as with the settle. Vulkan validation clean (RADV and llvmpipe), ASan+UBSan nothing new.
-  - **At MSAA 2 (the owner's), measured after the owner saw it slow everywhere:** the shaders run at every sample (the
-    cut-outs' SSAA) took the pixel's interlock, so a pixel's samples waited for each other: 063 8.00 ms against 4.80
-    before the settle, the cut-outs four times as long. They now take the sample's (`sample_interlock_ordered`: each
-    reads and writes its own sample's layer alone; needs `fragmentShaderSampleInterlock` too): 063 4.77-4.79 against
-    4.78-4.80; 009 5.07 against 4.64-4.71, the world draws testing and storing two samples each and the opaque ones no
-    longer rejected before their shader. The figures above are MSAA 1 (the pace settings).
 - Replaced the draw-order tie (`number_tie`, 2026-11-13 morning: each GEQUAL batch nearer by its place since the Z
   buffer's clear), whose rule needed tuning per case (map 099's tint, map 028's puddle) and still let the moss flicker
   in play; and before it a decal nudge of half a Z.
@@ -2905,9 +2510,8 @@ The pump is not built (step 2: it buys nothing while pictures wait for their rec
 today's schedule: the pictures between a vblank are still worked out ahead (`port_interp_schedule`, up to 16 a
 vblank) and shown at their times, at a rate that follows the renderer.
 
-- `--frame-rate unlocked` (`settings.json` `"frame_rate": "unlocked"`, the player menu's Display tab, Frame rate
-  "Unlocked"), `--frame-rate-cap N` (0 none; a slider under it until 2026-11-20, when the owner took the setting out:
-  now the command line's alone, for test runs), `--tearing` (`tearing`, off).
+- `--frame-rate unlocked` (`settings.json` `"frame_rate": "unlocked"`, the Display page's "Unlocked"),
+  `--frame-rate-cap N` (`frame_rate_cap`, 0 none; a slider under it), `--tearing` (`tearing`, off).
 - **The rate** (`port/include/port/unlocked_rate.h`, `unlocked_rate.c`; `unlocked_rate_test`, ctest
   `unlocked_rate`): between 60 and the cap (or 16 a vblank, 959). At each game vblank gs.c says whether the native
   GS was behind, as the cut judges it, or left pictures between of the vblank before out; and frame_interp.c gives
@@ -2923,14 +2527,14 @@ vblank) and shown at their times, at a rate that follows the renderer.
   so no vblank leaves the screen: PERFORMANCE.md, "the game's 57-58 vblanks a second uncapped" (#107).
 - **The swapchain** (present_vk.cpp): unlocked is mailbox whatever VSync says (the owner's choice), FIFO where
   there is no mailbox; with `--tearing` immediate, then mailbox. SDL_Renderer's presenter keeps VSync as set.
-- **Adaptive sync** (2026-11-14; `--adaptive-sync`, `settings.json` `display.adaptive_sync`, off; the player menu's
-  Display tab, Vertical sync "Adaptive"; `port/include/port/adaptive_sync.h`): for a FreeSync/G-Sync screen. The
-  swapchain FIFO at every rate (over VSync and `--tearing`; the SDL presenter's VSync on), every rate over 30 no more
-  than the screen's rate less rate²/3600 (161 at 170 Hz, 116 at 120: `adaptive_sync_cap_hz`, ctest `adaptive_sync`), and
-  `monitor` not timed by the screen's refreshes (they follow the pictures under VRR), so fixed rates are timed by the
-  game's clock and shown when they come. VRR itself is the screen's and the desktop's (KWin: full-screen windows by
-  default). Measured at 009:0 with the owner's settings: FIFO made, 115.9 a second shown at the 120 Hz screen's cap of
-  116 (without it, 404, immediate).
+- **Adaptive sync** (2026-11-14; `--adaptive-sync`, `settings.json` `display.adaptive_sync`, off; the Display page's
+  "Adaptive sync (VRR)"; `port/include/port/adaptive_sync.h`): for a FreeSync/G-Sync screen. The swapchain FIFO at
+  every rate (over VSync and `--tearing`; the SDL presenter's VSync on), every rate over 30 no more than the screen's
+  rate less rate²/3600 (161 at 170 Hz, 116 at 120: `adaptive_sync_cap_hz`, ctest `adaptive_sync`), and `monitor` not
+  timed by the screen's refreshes (they follow the pictures under VRR), so fixed rates are timed by the game's clock
+  and shown when they come. VRR itself is the screen's and the desktop's (KWin: full-screen windows by default).
+  Measured at 009:0 with the owner's settings: FIFO made, 115.9 a second shown at the 120 Hz screen's cap of 116
+  (without it, 404, immediate).
 
 **Measured** (map 000, the owner's settings, `pace_test.py --mode pace`, 169.83 Hz simulated screen, real time;
 `--renderer fast --native-msaa 2 --native-colour high`):

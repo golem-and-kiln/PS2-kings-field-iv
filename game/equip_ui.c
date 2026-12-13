@@ -640,9 +640,10 @@ static void step_editing_cursor(int delta) {
 }
 
 static void format_swap_key(char *out, size_t size) {
+    int layout = port_controls_layout();
     int s;
     for (s = 0; s < BINDING_SLOTS; s++) {
-        int b = port_controls_binding(ACTION_WEAPON_SWAP, s);
+        int b = port_controls_binding(layout, ACTION_WEAPON_SWAP, s);
         if (b != BINDING_NONE) {
             port_controls_binding_label(b, out, size);
             return;

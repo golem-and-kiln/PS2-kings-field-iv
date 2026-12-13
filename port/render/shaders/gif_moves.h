@@ -23,26 +23,20 @@
 #define IM_PREV 0x40u
 #define IM_PAIRED 0x80u
 
-// Every read of the three buffers is here, and each is held to the buffer as bound: a word past its end reads 0, as
-// AMD's bounds-checked loads give, where NVIDIA's GPUs fault and the device is lost (issues #331, #333). The header's
-// counts say what the frame has; these say what the buffer holds, should the two ever disagree.
 uint K(uint k, uint i) {
-    uint w = k * 16u + i;
-    return w < uint(kicks.length()) ? kicks[w] : 0u;
+    return kicks[k * 16u + i];
 }
 
 uint M(uint k, uint i) {
-    uint w = k * 16u + i;
-    return w < uint(moves.length()) ? moves[w] : 0u;
+    return moves[k * 16u + i];
 }
 
 float MF(uint k, uint i) {
-    return uintBitsToFloat(M(k, i));
+    return uintBitsToFloat(moves[k * 16u + i]);
 }
 
 bool run_bit(uint r) {
-    uint w = r >> 5;
-    return r < pic.counts.y && w < uint(pic.run_bits.length()) && (pic.run_bits[w] & (1u << (r & 31u))) != 0u;
+    return r < pic.counts.y && (pic.run_bits[r >> 5] & (1u << (r & 31u))) != 0u;
 }
 
 #include "past_band.h"

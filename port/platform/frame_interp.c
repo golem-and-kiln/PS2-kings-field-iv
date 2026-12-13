@@ -123,11 +123,6 @@ static struct {
    picture and n - 1 more between it and the next, evenly; otherwise (144, 165 Hz) a picture every
    1 / (F / 59.94) of a vblank from vblank 0 on, wherever it falls. Each is the time the window shows it
    at (port/platform/video.c), and what the picture shows is the game's world at that time.
-   --game-speed shortens the vblank (port_vblank_wall_seconds) and the pictures a vblank with it, so that the
-   pictures a second of the host stay F (59.94 at 60 and below, the vblanks' at 1x): fewer a vblank, and under one
-   some vblanks have none (port_interp_vblank_due). Those are not drawn at all (gs.c leaves the vblank's own picture
-   out, as it does above 60 where the phases need not include 0), rather than drawn and left out by the window, and
-   the window, never given more than F a second, does not wait on vsync for them and slow the game.
    With the screen's rate (PORT_FRAME_RATE_MONITOR), once the screen's refresh clock is sure of its
    refreshes (port_video_refresh_schedule), one picture each refresh instead, timed for it: the screen
    keeps its own time (169.83 Hz where the system names 170), and pictures on any other clock beat
@@ -141,7 +136,7 @@ static struct {
    mailbox, so that each refresh shows the newest, or immediate with --tearing.
    With adaptive sync (port/include/port/adaptive_sync.h) every rate over 30 is kept under its cap, the screen's
    rate too, and is timed as a fixed rate is: the screen refreshes at each picture's time. */
-#define UNLOCKED_MOST_A_VBLANK PORT_INTERP_MOST_A_VBLANK /* (gs.c's schedule's room) */
+#define UNLOCKED_MOST_A_VBLANK 16 /* (gs.c's schedule's room) */
 
 /* Unlocked's pictures asked for a second. They follow what the window shows: a quarter more than it showed in the
    last half second (port_video_pictures_per_second), so the renderer always has a picture to make next and few are
@@ -176,8 +171,8 @@ static int unlocked_asked_hz(void) {
 
         follow = !(e != NULL && strcmp(e, "0") == 0);
     }
-    if (!follow || shown <= 0 || port_gs_budgets_pictures()) {
-        return top; /* (a renderer that leaves out what it would not have in time picks among them all) */
+    if (!follow || shown <= 0) {
+        return top;
     }
     asked = (int)(shown * 1.25);
     asked = asked < UNLOCKED_LEAST_HZ ? UNLOCKED_LEAST_HZ : asked;
@@ -199,54 +194,30 @@ int port_frame_rate_hz(void) {
         hz = unlocked_asked_hz();
     }
     hz = hz > 30 ? under_adaptive_sync_cap(hz) : hz; /* (the PS2's 30 is a second vblank's, as it was) */
-    return hz < 30 ? 30 : hz;
-}
-
-/* The pictures the window shows a second of the host's: the frame rate's, and at 60 and below a vblank's at 1x
-   (59.94: the PS2's vblanks, each a picture, as they always were) */
-static double shown_a_second(void) {
-    int hz = port_frame_rate_hz();
-
-    return hz > 60 ? (double)hz : 60000.0 / 1001.0;
+    return hz < 30 ? 30 : hz > 1000 ? 1000 : hz;
 }
 
 static double pictures_a_vblank(void) {
-    /* (a vblank's host seconds, port_vblank_wall_seconds, in the order 1x always reckoned them: exactly as before at 1x,
-       whose division is by 1) */
-    double p = shown_a_second() * 1001.0 / 60000.0 / port_game_speed(), n;
+    double p, n;
 
     if (port_options.frame_rate == PORT_FRAME_RATE_UNLOCKED) {
-        return p; /* (a fraction: the renderer picks among them) */
+        return port_frame_rate_hz() * 1001.0 / 60000.0; /* (a fraction: the renderer picks among them) */
     }
+    p = port_frame_rate_hz() * 1001.0 / 60000.0;
     n = floor(p + 0.5);
     return n >= 1 && fabs(p - n) <= 0.01 * n ? n : p;
-}
-
-/* Whether the vblank has a picture at all: under one a vblank (--game-speed above 1x), one of the pictures a
-   second's times falls in it or none does */
-static int vblank_due(uint64_t vblank, double p) {
-    return p >= 1.0 || ceil((double)vblank * p - 1e-6) < (double)(vblank + 1) * p - 1e-6;
-}
-
-int port_interp_vblank_due(uint64_t vblank) {
-    return vblank_due(vblank, pictures_a_vblank());
 }
 
 int port_interp_schedule(uint64_t vblank, double *phases, int max) {
     double p = pictures_a_vblank(), i;
     int n = 0;
 
-    if (max < 1) {
+    if (port_frame_rate_hz() <= 30 || p < 1.0 || max < 1) {
         phases[0] = 0;
         return 1;
     }
-    if (port_frame_rate_hz() <= 60) {
-        /* a vblank's own picture, where it has one (60 and below: no pictures between are shown) */
-        phases[0] = 0;
-        return vblank_due(vblank, p);
-    }
     if (port_options.frame_rate == PORT_FRAME_RATE_MONITOR && (n = port_video_refresh_schedule(vblank, phases, max)) >= 0) {
-        return n; /* (none: a vblank shorter than a refresh, --game-speed, with no refresh in it) */
+        return n;
     }
     n = 0;
     if (p == floor(p)) {
@@ -3261,13 +3232,6 @@ static int gpu_frame(const Camera *between, double t, void (*send)(int path, con
             f->mid0[i * 4 + 3] = (float)pending.before.t[i];
         }
     }
-    for (int i = 0; i < 3; i++) {
-        f->mid1[i * 4 + 0] = (float)pending.scan.camera.r[i][0];
-        f->mid1[i * 4 + 1] = (float)pending.scan.camera.r[i][1];
-        f->mid1[i * 4 + 2] = (float)pending.scan.camera.r[i][2];
-        f->mid1[i * 4 + 3] = (float)pending.scan.camera.t[i];
-    }
-    f->world_az = (float)pending.scan.screen.az;
     f->kicks = gpu_kicks;
     f->runs = o != NULL ? (uint32_t)o->nruns : 0;
     {
@@ -3325,8 +3289,7 @@ static int gpu_frame(const Camera *between, double t, void (*send)(int path, con
 }
 
 /* A picture between on the GPU: its time, its cameras, and the runs that move with their model then */
-static void gpu_picture(const Camera *between, double t, MouseTurn hand, double shown_s, int leave_out_late,
-                        double phase) {
+static void gpu_picture(const Camera *between, double t, MouseTurn hand, double shown_s, int leave_out_late) {
     static uint32_t *bits;
     static size_t bits_room;
     const Objects *o = pending.objects;
@@ -3349,12 +3312,6 @@ static void gpu_picture(const Camera *between, double t, MouseTurn hand, double 
         pic.mid[i * 4 + 2] = (float)between->r[i][2];
         pic.mid[i * 4 + 3] = (float)between->t[i];
     }
-    pic.screen[0] = (float)pending.scan.screen.sx;
-    pic.screen[1] = (float)pending.scan.screen.sy;
-    pic.screen[2] = (float)pending.scan.screen.cx;
-    pic.screen[3] = (float)pending.scan.screen.cy;
-    pic.screen[4] = (float)pending.scan.screen.cz;
-    pic.screen[5] = (float)pending.scan.screen.az;
     if (bits_room < words + 1) {
         free(bits);
         bits_room = words * 2 + 1;
@@ -3376,7 +3333,6 @@ static void gpu_picture(const Camera *between, double t, MouseTurn hand, double 
     pic.t = (float)t;
     pic.shown_s = shown_s;
     pic.leave_out_late = (uint32_t)leave_out_late;
-    pic.phase = (float)phase;
     pic.hand_yaw_rad = hand.yaw_rad;
     pic.hand_pitch_rad = hand.pitch_rad;
     pic.runs = o != NULL ? (uint32_t)o->nruns : 0;
@@ -3586,20 +3542,6 @@ static int camera_lead(Camera *c, double t, double picture_vblank, MouseTurn *ha
 }
 
 /* The hand has moved since `hand` (the renderer turns the picture on by it as it draws it) */
-/* (developers', KF4_INTERP_T0=1: slice 4b's tests) the frame's own vblank drawn as a picture between at t 0 as when
-   the mouse turned, with no mouse: the frame taken at its own vblank and every picture shown a picture between, under
-   a pad script that repeats (the scene renderer's frame held back: docs/plans/scene-slice4-results.md, "4b") */
-static int t0_pictures(void) {
-    static int on = -1;
-
-    if (on < 0) {
-        const char *e = getenv("KF4_INTERP_T0");
-
-        on = e != NULL && atoi(e) != 0;
-    }
-    return on;
-}
-
 static int hand_moved_since(MouseTurn hand) {
     MouseTurn since = port_mouse_lead_since(hand, HUGE_VAL); /* (to the newest reading) */
 
@@ -3621,7 +3563,19 @@ int port_interp_picture(uint64_t vblank, double phase, void (*send)(int path, co
     }
     between = interp_camera_between(&pending.before, &pending.scan.camera, t);
     led = camera_lead(&between, t, (double)vblank + phase, &hand);
-    if (t == 0 && !led && !hand_moved_since(hand) && !t0_pictures()) {
+    if (t == 0 && !led && !hand_moved_since(hand)) {
+        DISP_LOCK();
+        if (pending.scan.screen.sx != 0 && pending.scan.screen.sy != 0) {
+            disp_cam.cam = pending.before;
+            disp_cam.sx = pending.scan.screen.sx;
+            disp_cam.sy = pending.scan.screen.sy;
+            disp_cam.cx = pending.scan.screen.cx;
+            disp_cam.cy = pending.scan.screen.cy;
+            disp_cam.hand = hand;
+            disp_cam.gpu = 0;
+            disp_cam.valid = 1;
+        }
+        DISP_UNLOCK();
         return 0; /* the frame shown, as the game drew it (turned by the mouse, it is drawn again as the others) */
     }
     if (pending.gpu == 0) {
@@ -3641,10 +3595,10 @@ int port_interp_picture(uint64_t vblank, double phase, void (*send)(int path, co
     DISP_UNLOCK();
     outside_check(&between, t, phase, pending.gpu > 0);
     if (pending.gpu > 0) {
-        /* (unlocked: the renderer leaves out a picture it would be late for; not when drawn when ready) */
-        int unlocked = port_options.frame_rate == PORT_FRAME_RATE_UNLOCKED && phase > 0 && !port_video_draw_when_ready();
+        /* (unlocked: the renderer leaves out a picture it would be late for) */
+        int unlocked = port_options.frame_rate == PORT_FRAME_RATE_UNLOCKED && phase > 0;
 
-        gpu_picture(&between, t, hand, port_video_picture_due_s(PORT_PICTURE_TAG(vblank, phase)), unlocked, phase);
+        gpu_picture(&between, t, hand, port_video_picture_due_s(PORT_PICTURE_TAG(vblank, phase)), unlocked);
     } else {
         replay_pending(&between, t, 0, send, 0);
     }
@@ -3659,7 +3613,7 @@ int port_interp_picture(uint64_t vblank, double phase, void (*send)(int path, co
    read them.) Also after a frame with a COPY_RESTORE copy (the map change's last frame): the uploads go
    again in their order, then the copy, from the game's frame. */
 void port_interp_end_vblank(void (*send)(int path, const void *data, size_t bytes)) {
-    if (pending.size != 0 && pending.age == 1 && pending.dirty && !(pending.gpu > 0 && port_gs_between_leaves_memory())) {
+    if (pending.size != 0 && pending.age == 1 && pending.dirty) {
         replay_pending(&pending.scan.camera, 1.0, 1, send, 0);
         pending.dirty = 0;
     }

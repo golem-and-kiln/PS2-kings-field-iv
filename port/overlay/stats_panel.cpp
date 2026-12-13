@@ -5,9 +5,9 @@
 //   - the stats panel: what the game keeps about the player and never shows, with bars toward the next
 //     level, the next point of Physical and Magic Power, the weapon's and the spells' levels, and the
 //     equipment's wear; shown and hidden by its key (F6);
-//   - the hit log (bottom left: each hit dealt and taken, the real damage); the health bar of the creature
-//     last hit is the game's own drawing (game/stats_bar.c);
-//   - its section of the player menu's Gameplay tab.
+//   - the hit log (bottom left: each hit dealt and taken, the real damage) and the health bar of the
+//     creature last hit (top middle);
+//   - its section of the Gameplay page.
 // Everything runs on the game's thread at the vblank. The panel never takes the keyboard, mouse or
 // controller from the game: it takes input only while the overlay is open (to move it).
 //
@@ -26,7 +26,6 @@
 
 extern "C" {
 #include "port/host.h"
-#include "port/own_text.h"
 #include "port/overlay.h"
 #include "port/platform.h"
 #include "port/settings.h"
@@ -40,13 +39,14 @@ const ImVec4 colour_dim(0.62f, 0.62f, 0.62f, 1.0f);
 const ImVec4 colour_good(0.55f, 0.85f, 0.55f, 1.0f);
 const ImVec4 colour_bad(0.95f, 0.45f, 0.4f, 1.0f);
 
-const char *const element_names[9] = {OWN_WORD("Slash"), OWN_WORD("Blunt"), OWN_WORD("Stab"), OWN_WORD("Fire"), OWN_WORD("Earth"), OWN_WORD("Wind"), OWN_WORD("Water"), OWN_WORD("Light"), OWN_WORD("Dark")};
+const char *const element_names[9] = {"Slash", "Blunt", "Stab", "Fire", "Earth", "Wind", "Water", "Light", "Dark"};
 // the port's names for the six timed ailments, by what each does (docs/port/EXTENDED_STATS.md)
-const char *const ailment_names[6] = {OWN_WORD("Poison"), OWN_WORD("Paralysis"), OWN_WORD("Darkness"), OWN_WORD("Curse"), OWN_WORD("Slow"), OWN_WORD("Magic seal")};
-const char *const slot_names[PORT_STATS_SLOTS] = {OWN_WORD("Weapon"), OWN_WORD("Shield"), OWN_WORD("Helm"),     OWN_WORD("Armour"), OWN_WORD("Gloves"),
-                                                  OWN_WORD("Boots"),  OWN_WORD("Ring"),   OWN_WORD("Bracelet"), OWN_WORD("Amulet")};
+const char *const ailment_names[6] = {"Poison", "Paralysis", "Darkness", "Curse", "Slow", "Magic seal"};
+const char *const slot_names[PORT_STATS_SLOTS] = {"Weapon", "Shield", "Helm",     "Armour", "Gloves",
+                                                  "Boots",  "Ring",   "Bracelet", "Amulet"};
 
 const unsigned long long LOG_VBLANKS = 60 * 5;    // a hit stays in the log 5 seconds
+const unsigned long long TARGET_VBLANKS = 60 * 6; // the target's bar, 6 seconds after the last hit
 const int LOG_LINES = 7;
 
 PortStatsSnapshot snap;   // the game's thread's, read at the vblank (port_stats_overlay_update)
@@ -68,76 +68,75 @@ void bar(float fraction, const char *text, const ImVec4 &colour) {
     ImGui::PopStyleColor();
 }
 
-void title(const char *english) {
-    const char *text = port_own_text(english);
+void title(const char *text) {
     ImGui::PushStyleColor(ImGuiCol_Text, colour_title);
     ImGui::SeparatorText(text);
     ImGui::PopStyleColor();
 }
 
 void level_section(const PortStatsSnapshot &s) {
-    char text[192];
+    char text[96];
 
-    title(OWN_WORD("Level"));
-    ImGui::Text(port_own_text("Level %d"), s.level);
+    title("Level");
+    ImGui::Text("Level %d", s.level);
     ImGui::SameLine();
-    ImGui::TextColored(colour_dim, port_own_text("experience %d%s"), s.experience, s.fortune ? port_own_text(" (x2 now)") : "");
+    ImGui::TextColored(colour_dim, "experience %d%s", s.experience, s.fortune ? " (x2 now)" : "");
     if (s.level_to > 0) {
         int span = s.level_to - s.level_from;
-        std::snprintf(text, sizeof(text), port_own_text("%d to level %d"), s.level_to - s.experience, s.level + 1);
+        std::snprintf(text, sizeof(text), "%d to level %d", s.level_to - s.experience, s.level + 1);
         bar(span > 0 ? (float)(s.experience - s.level_from) / (float)span : 1.0f, text, ImVec4(0.75f, 0.6f, 0.25f, 1));
-        ImGui::TextColored(colour_dim, port_own_text("Next: HP +%d  MP +%d  Physical +%d  Magic +%d"), s.next_hp, s.next_mp,
+        ImGui::TextColored(colour_dim, "Next: HP +%d  MP +%d  Physical +%d  Magic +%d", s.next_hp, s.next_mp,
                            s.next_power, s.next_magic);
     } else {
-        ImGui::TextColored(colour_dim, "%s", port_own_text("The last level"));
+        ImGui::TextColored(colour_dim, "The last level");
     }
 }
 
 void power_section(const PortStatsSnapshot &s) {
-    char text[192];
+    char text[96];
 
-    title(OWN_WORD("Physical and Magic Power"));
-    ImGui::Text(port_own_text("Physical %d"), s.power_base);
+    title("Physical and Magic Power");
+    ImGui::Text("Physical %d", s.power_base);
     if (s.power != s.power_base) {
         ImGui::SameLine();
-        ImGui::TextColored(colour_dim, port_own_text("(%d in effect)"), s.power);
+        ImGui::TextColored(colour_dim, "(%d in effect)", s.power);
     }
     if (s.power_base < 999) {
-        std::snprintf(text, sizeof(text), port_own_text("%d / 100 weapon hits"), s.power_uses);
+        std::snprintf(text, sizeof(text), "%d / 100 weapon hits", s.power_uses);
         bar((float)s.power_uses / 100.0f, text, ImVec4(0.7f, 0.35f, 0.3f, 1));
     }
-    ImGui::Text(port_own_text("Magic %d"), s.magic_base);
+    ImGui::Text("Magic %d", s.magic_base);
     if (s.magic != s.magic_base) {
         ImGui::SameLine();
-        ImGui::TextColored(colour_dim, port_own_text("(%d in effect)"), s.magic);
+        ImGui::TextColored(colour_dim, "(%d in effect)", s.magic);
     }
     if (s.magic_base < 999) {
-        std::snprintf(text, sizeof(text), port_own_text("%d / 100 spells"), s.magic_uses);
+        std::snprintf(text, sizeof(text), "%d / 100 spells", s.magic_uses);
         bar((float)s.magic_uses / 100.0f, text, ImVec4(0.35f, 0.4f, 0.8f, 1));
     }
     if (s.power_fill_frames > 0)
-        ImGui::TextColored(colour_dim, port_own_text("Weapon gauge fills in %.1f s"), seconds(s.power_fill_frames));
+        ImGui::TextColored(colour_dim, "Weapon gauge fills in %.1f s", seconds(s.power_fill_frames));
     if (s.magic_fill_frames > 0)
-        ImGui::TextColored(colour_dim, port_own_text("Magic gauge (%s) fills in %.1f s"), s.charging_magic, seconds(s.magic_fill_frames));
-    ImGui::TextColored(s.weight > s.max_weight ? colour_bad : colour_dim, port_own_text("Weight %d.%d / %d.%d lb%s"), s.weight / 10,
+        ImGui::TextColored(colour_dim, "Magic gauge (%s) fills in %.1f s", s.charging_magic, seconds(s.magic_fill_frames));
+    ImGui::TextColored(s.weight > s.max_weight ? colour_bad : colour_dim, "Weight %d.%d / %d.%d lb%s", s.weight / 10,
                        s.weight % 10, s.max_weight / 10, s.max_weight % 10,
-                       s.weight > s.max_weight ? port_own_text(": slowed, no running") : "");
+                       s.weight > s.max_weight ? ": slowed, no running" : "");
 }
 
 void weapon_section(const PortStatsSnapshot &s) {
     const PortStatsItem &w = s.items[0];
-    char text[192];
+    char text[96];
 
     if (w.none)
         return;
-    title(OWN_WORD("Weapon level"));
+    title("Weapon level");
     ImGui::Text("%s", w.name);
     ImGui::SameLine();
-    ImGui::TextColored(colour_dim, port_own_text("level %d / 3"), w.weapon_level);
+    ImGui::TextColored(colour_dim, "level %d / 3", w.weapon_level);
     // Player_CountWeaponUse: the level rises at 180 and 480 hits
     if (w.weapon_level < 3) {
         int from = w.weapon_level == 1 ? 0 : 180, to = w.weapon_level == 1 ? 180 : 480;
-        std::snprintf(text, sizeof(text), port_own_text("%d / %d hits"), w.weapon_uses, to);
+        std::snprintf(text, sizeof(text), "%d / %d hits", w.weapon_uses, to);
         bar((float)(w.weapon_uses - from) / (float)(to - from), text, ImVec4(0.7f, 0.55f, 0.3f, 1));
     }
 }
@@ -147,7 +146,7 @@ void spells_section(const PortStatsSnapshot &s) {
 
     if (s.spell_count == 0)
         return;
-    title(OWN_WORD("Spell levels"));
+    title("Spell levels");
     if (ImGui::BeginTable("spells", 2, ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch, 1.1f);
         ImGui::TableSetupColumn("bar", ImGuiTableColumnFlags_WidthStretch, 1.0f);
@@ -159,7 +158,7 @@ void spells_section(const PortStatsSnapshot &s) {
             ImGui::TableNextColumn();
             // Player_CountMagicUse: level 2 at 50 uses, 3 at 150
             if (sp.level >= 3) {
-                ImGui::TextColored(colour_dim, "%s", port_own_text("level 3"));
+                ImGui::TextColored(colour_dim, "level 3");
             } else {
                 int from = sp.level == 1 ? 0 : 50, to = sp.level == 1 ? 50 : 150;
                 std::snprintf(text, sizeof(text), "%d: %d / %d", sp.level, sp.experience, to);
@@ -173,7 +172,7 @@ void spells_section(const PortStatsSnapshot &s) {
 void durability_section(const PortStatsSnapshot &s) {
     char text[64];
 
-    title(OWN_WORD("Wear"));
+    title("Wear");
     if (ImGui::BeginTable("wear", 2, ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch, 1.1f);
         ImGui::TableSetupColumn("bar", ImGuiTableColumnFlags_WidthStretch, 1.0f);
@@ -202,25 +201,25 @@ void durability_section(const PortStatsSnapshot &s) {
 }
 
 void ailment_section(const PortStatsSnapshot &s) {
-    title(OWN_WORD("Ailments"));
+    title("Ailments");
     if (ImGui::BeginTable("ailments", 3, ImGuiTableFlags_SizingStretchProp)) {
         for (int i = 0; i < 6; i++) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            ImGui::Text("%s", port_own_text(ailment_names[i]));
+            ImGui::Text("%s", ailment_names[i]);
             ImGui::TableNextColumn();
-            ImGui::TextColored(s.ailment_defence[i] > 0 ? colour_good : colour_dim, port_own_text("defence %d%%"), s.ailment_defence[i]);
+            ImGui::TextColored(s.ailment_defence[i] > 0 ? colour_good : colour_dim, "defence %d%%", s.ailment_defence[i]);
             ImGui::TableNextColumn();
             if (s.ailment_frames[i] > 0) {
                 // timed_flags wear by ailment_wear_thirds / 3 a frame (Demon Armor, Purity Amulet)
                 int frames = s.ailment_frames[i] * 3 / (s.ailment_wear_thirds > 0 ? s.ailment_wear_thirds : 3);
-                ImGui::TextColored(colour_bad, port_own_text("%.0f s left"), seconds(frames));
+                ImGui::TextColored(colour_bad, "%.0f s left", seconds(frames));
             }
         }
         ImGui::EndTable();
     }
     if (s.ailment_wear_thirds != 3)
-        ImGui::TextColored(colour_dim, port_own_text("Ailments wear off %s"), s.ailment_wear_thirds < 3 ? port_own_text("1.5x slower") : port_own_text("faster (x0.75)"));
+        ImGui::TextColored(colour_dim, "Ailments wear off %s", s.ailment_wear_thirds < 3 ? "1.5x slower" : "faster (x0.75)");
 }
 
 void body_section(const PortStatsSnapshot &s) {
@@ -228,30 +227,30 @@ void body_section(const PortStatsSnapshot &s) {
                s.damage_to_mp || s.drain_curse || s.fire_taken_percent != 100;
     if (!any)
         return;
-    title(OWN_WORD("Recovery and drain"));
+    title("Recovery and drain");
     // Player_UpdateStatus: one point every period frames (150 / the items' total, Player_SumWornBonuses)
     if (s.hp_regen_period)
-        ImGui::TextColored(colour_good, port_own_text("HP +1 every %.1f s"), seconds(s.hp_regen_period));
+        ImGui::TextColored(colour_good, "HP +1 every %.1f s", seconds(s.hp_regen_period));
     if (s.hp_drain_period)
-        ImGui::TextColored(colour_bad, port_own_text("HP -1 every %.1f s"), seconds(s.hp_drain_period));
+        ImGui::TextColored(colour_bad, "HP -1 every %.1f s", seconds(s.hp_drain_period));
     if (s.mp_regen_period)
-        ImGui::TextColored(colour_good, port_own_text("MP +1 every %.1f s"), seconds(s.mp_regen_period));
+        ImGui::TextColored(colour_good, "MP +1 every %.1f s", seconds(s.mp_regen_period));
     if (s.mp_drain_period)
-        ImGui::TextColored(colour_bad, port_own_text("MP -1 every %.1f s"), seconds(s.mp_drain_period));
+        ImGui::TextColored(colour_bad, "MP -1 every %.1f s", seconds(s.mp_drain_period));
     if (s.damage_to_hp)
-        ImGui::TextColored(colour_good, port_own_text("%d%% of damage dealt heals HP"), s.damage_to_hp);
+        ImGui::TextColored(colour_good, "%d%% of damage dealt heals HP", s.damage_to_hp);
     if (s.damage_to_mp)
-        ImGui::TextColored(colour_good, port_own_text("%d%% of damage dealt restores MP"), s.damage_to_mp);
+        ImGui::TextColored(colour_good, "%d%% of damage dealt restores MP", s.damage_to_mp);
     if (s.drain_curse)
-        ImGui::TextColored(colour_bad, "%s", port_own_text("Drained: Physical and Magic halved, HP and MP -1 a second"));
+        ImGui::TextColored(colour_bad, "Drained: Physical and Magic halved, HP and MP -1 a second");
     if (s.fire_taken_percent != 100)
-        ImGui::TextColored(colour_bad, port_own_text("Fire damage taken %d%%"), s.fire_taken_percent);
+        ImGui::TextColored(colour_bad, "Fire damage taken %d%%", s.fire_taken_percent);
 }
 
 void effects_section(const PortStatsSnapshot &s) {
     if (s.effect_count == 0 && s.timer_count == 0)
         return;
-    title(OWN_WORD("Hidden effects"));
+    title("Hidden effects");
     for (int i = 0; i < s.effect_count; i++) {
         const PortStatsEffect &e = s.effects[i];
         ImGui::TextColored(colour_dim, "%s:", e.item);
@@ -266,8 +265,7 @@ void effects_section(const PortStatsSnapshot &s) {
     }
 }
 
-// (drawn over the game, never taking the mouse: nothing in it is pressed)
-void panel() {
+void panel(bool overlay_open) {
     const ImGuiViewport *viewport = ImGui::GetMainViewport();
     float em = ImGui::GetFontSize();
     float column = em * 17.0f;
@@ -276,8 +274,10 @@ void panel() {
                             ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
     ImGui::SetNextWindowBgAlpha(0.86f);
     ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing |
-                             ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav;
-    if (!ImGui::Begin((std::string(port_own_text("Extended stats")) + "###stats").c_str(), nullptr, flags)) {
+                             ImGuiWindowFlags_NoCollapse;
+    if (!overlay_open)
+        flags |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav;
+    if (!ImGui::Begin("Extended stats", nullptr, flags)) {
         ImGui::End();
         return;
     }
@@ -316,14 +316,14 @@ void hit_log() {
         const PortStatsHit &h = hits[i];
         unsigned long long age = now - h.vblank;
         float alpha = age + 40 > LOG_VBLANKS ? (float)(LOG_VBLANKS - age) / 40.0f : 1.0f;
-        char text[192];
+        char text[96];
         ImU32 colour;
         if (h.kind == PORT_STATS_HIT_DEALT) {
-            std::snprintf(text, sizeof(text), port_own_text("%d damage%s  (%d/%d)"), h.amount, h.killed ? port_own_text(", killed") : "", h.left, h.max);
+            std::snprintf(text, sizeof(text), "%d damage%s  (%d/%d)", h.amount, h.killed ? ", killed" : "", h.left, h.max);
             colour = IM_COL32(255, 235, 170, (int)(255 * alpha));
         } else {
-            std::snprintf(text, sizeof(text), port_own_text("-%d HP%s  (%d/%d)"), h.amount,
-                          h.kind == PORT_STATS_HIT_OTHER ? port_own_text(" (not a hit)") : "", h.left, h.max);
+            std::snprintf(text, sizeof(text), "-%d HP%s  (%d/%d)", h.amount,
+                          h.kind == PORT_STATS_HIT_OTHER ? " (not a hit)" : "", h.left, h.max);
             colour = h.kind == PORT_STATS_HIT_TAKEN ? IM_COL32(255, 120, 110, (int)(255 * alpha))
                                                     : IM_COL32(200, 150, 230, (int)(255 * alpha));
         }
@@ -333,6 +333,29 @@ void hit_log() {
         draw->AddText(font, size, ImVec2(x, y), colour, text);
         y -= size * 1.3f;
     }
+}
+
+void target_bar() {
+    PortStatsHit t;
+    if (!port_stats_target(&t, TARGET_VBLANKS) || t.max <= 0)
+        return;
+    const ImGuiViewport *viewport = ImGui::GetMainViewport();
+    ImDrawList *draw = ImGui::GetBackgroundDrawList();
+    ImFont *font = ImGui::GetFont();
+    float size = viewport->Size.y / 36.0f > 14.0f ? viewport->Size.y / 36.0f : 14.0f;
+    float width = viewport->Size.x * 0.3f, height = size * 0.7f;
+    float x = viewport->Pos.x + (viewport->Size.x - width) * 0.5f, y = viewport->Pos.y + size * 1.2f;
+    float fraction = (float)t.left / (float)t.max;
+    char text[64];
+
+    if (fraction > 1.0f)
+        fraction = 1.0f;
+    draw->AddRectFilled(ImVec2(x - 2, y - 2), ImVec2(x + width + 2, y + height + 2), IM_COL32(0, 0, 0, 170), 3.0f);
+    draw->AddRectFilled(ImVec2(x, y), ImVec2(x + width * fraction, y + height), IM_COL32(190, 50, 40, 230), 2.0f);
+    std::snprintf(text, sizeof(text), "%d / %d", t.left, t.max);
+    ImVec2 extent = font->CalcTextSizeA(size * 0.8f, FLT_MAX, 0.0f, text);
+    draw->AddText(font, size * 0.8f, ImVec2(x + (width - extent.x) * 0.5f, y + height + size * 0.15f),
+                  IM_COL32(255, 235, 200, 255), text);
 }
 
 bool panel_shown() {
@@ -366,11 +389,12 @@ extern "C" void port_stats_overlay_update(void) {
     if (!want && port_stats_options.damage && snap.valid) {
         PortStatsHit h;
         unsigned long long now = port_vblank_count();
-        want = port_stats_hits(&h, 1, now > LOG_VBLANKS ? now - LOG_VBLANKS : 0) > 0;
+        want = port_stats_hits(&h, 1, now > LOG_VBLANKS ? now - LOG_VBLANKS : 0) > 0 ||
+               port_stats_target(&h, TARGET_VBLANKS);
     }
     static const bool log = std::getenv("KF4_STATS_LOG") != nullptr;
     if (log && want != wanted.load(std::memory_order_relaxed))
-        std::fprintf(stderr, "[stats] vblank %llu: the mod %s\n", (unsigned long long)port_vblank_count(),
+        std::fprintf(stderr, "[stats] vblank %llu: the mod %s\n", port_vblank_count(),
                      want ? "draws (the overlay is up)" : "draws nothing");
     wanted = want;
 }
@@ -384,7 +408,7 @@ extern "C" void port_stats_overlay_fonts(void) {
     stats_menus_fonts();
 }
 
-extern "C" void port_stats_overlay_draw(int x, int y, int width, int height) {
+extern "C" void port_stats_overlay_draw(int overlay_open, int x, int y, int width, int height) {
     if (!port_stats_options.on || !snap.valid)
         return;
     uint32_t mxcsr = port_host_float_begin(); // the numbers are formatted in the host's rounding
@@ -392,8 +416,68 @@ extern "C" void port_stats_overlay_draw(int x, int y, int width, int height) {
     stats_timers_draw(x, y, width, height);
     if (port_stats_options.damage && !snap.in_menu) {
         hit_log();
+        target_bar();
     }
     if (panel_shown())
-        panel();
+        panel(overlay_open != 0);
     port_host_float_end(mxcsr);
+}
+
+extern "C" void port_stats_overlay_mods(void) {
+    PortStatsOptions &o = port_stats_options;
+    bool on = o.on != 0;
+
+    ImGui::SeparatorText("Extended stats");
+    if (ImGui::Checkbox("Extended stats in the game's menus", &on)) {
+        port_stats_set_on(on);
+        o.menus = 1; // the menus' lines are what the mod is (extended_stats_menus stays in settings.json)
+        port_settings_changed();
+    }
+    ImGui::SetItemTooltip("What the game keeps about you and never shows, in its own menus. It only reads the game.\n"
+                          "(--extended-stats)");
+    if (o.forced) {
+        ImGui::SameLine();
+        ImGui::TextColored(colour_title, "(on for this run: command line)");
+    }
+    ImGui::Indent();
+    ImGui::PushStyleColor(ImGuiCol_Text, colour_dim);
+    ImGui::TextWrapped("The main menu and Status: the experience to the next level, the hits and spells to the next "
+                       "Physical and Magical point, the weapon's level, the ailments' time left. Equipment: the durability "
+                       "of each piece, the weapon's level, the hidden effects of what you wear. Item and Arrange: what "
+                       "the item under the cursor does.");
+    ImGui::PopStyleColor();
+    ImGui::BeginDisabled(!o.on);
+    bool panel = o.panel != 0, damage = o.damage != 0, durability = o.durability != 0, timers = o.timers != 0;
+    if (ImGui::Checkbox("Equipment durability", &durability)) {
+        o.durability = durability;
+        port_settings_changed();
+    }
+    ImGui::SetItemTooltip("The percent each piece's values count at, worn down by hits (the smith mends it).");
+    if (ImGui::Checkbox("Ailment timers on screen", &timers)) {
+        o.timers = timers;
+        port_settings_changed();
+    }
+    ImGui::SetItemTooltip("While you play, the ailments running and the timed effects of spells and items (Power\n"
+                          "Seed, Widda Needle ...), each with its seconds left, beside the minimap (above it in a\n"
+                          "bottom corner, below it in a top one), or in its corner with the minimap off.");
+    if (ImGui::Checkbox("Hit log and the target's health", &damage)) {
+        o.damage = damage;
+        port_settings_changed();
+    }
+    ImGui::SetItemTooltip("Each hit you deal or take, with its real damage and the HP left (bottom left), and the\n"
+                          "health bar of the creature you last hit (top).");
+    if (ImGui::Checkbox("Stats panel on its key (F6)", &panel)) {
+        o.panel = panel;
+        port_settings_changed();
+    }
+    ImGui::SetItemTooltip("Everything in one free-floating panel, shown and hidden by its key (F6, rebind it on the Controls\n"
+                          "page: \"Show / hide the stats panel\"); it can be moved while the overlay is open.");
+    ImGui::SameLine();
+    bool open = port_stats_panel_open() != 0;
+    ImGui::BeginDisabled(!o.panel);
+    if (ImGui::Checkbox("Shown now", &open))
+        port_stats_set_panel_open(open);
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::Unindent();
 }
