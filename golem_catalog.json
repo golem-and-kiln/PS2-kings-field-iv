@@ -8,10 +8,11 @@
   "releaseDate": "2001-10-04",
   "releaseYear": "2001",
   "developer": "FromSoftware",
-  "publisher": "Agetec / FromSoftware",
+  "publisher": "FromSoftware / Agetec",
   "genre": "First-Person Action RPG",
-  "summary": "King's Field: The Ancient City (King's Field IV) is a 2001 first-person dark fantasy action RPG developed by FromSoftware for PlayStation 2.",
+  "summary": "King's Field IV (released in North America as King's Field: The Ancient City) is a 2001 first-person dark fantasy action RPG developed by FromSoftware for PlayStation 2.",
   "libretroSystem": "Sony_-_PlayStation_2",
   "libretroName": "King's Field - The Ancient City (USA)",
-  "wikipediaSlug": "King%27s_Field_IV"
+  "wikipediaSlug": "King%27s_Field_IV",
+  "steamGridDbGameId": 5258591
 }
