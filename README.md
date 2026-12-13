@@ -5,7 +5,7 @@
 
 ---
 
-**`kf4ps2-golem`** is the private Golem repository for **King's Field IV / King's Field: The Ancient City** (PS2), housing the native PC port source tree (`game/`, `port/`, `patches/`), and custom SheeshFr / Golem gameplay, HUD, bestiary, equipment, and input overhauls for **Golem Play**.
+**`kf4ps2-golem`** is the private Golem repository for **King's Field IV / King's Field: The Ancient City** (PS2), housing the native PC port source tree (`game/`, `port/`, `patches/`), and custom SheeshFr / Golem gameplay, HUD, bestiary, equipment, and input overhauls for **Golem**.
 
 ## Upstream Attribution
 
