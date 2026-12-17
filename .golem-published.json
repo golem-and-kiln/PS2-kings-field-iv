@@ -1,12 +1,12 @@
 {
-    "gameKey":  "kings-field-iv",
-    "rawTitle":  "King\u0027s Field IV",
-    "displayTitle":  "King\u0027s Field: The Ancient City",
-    "platform":  "ps2",
-    "repoName":  "kf4ps2",
-    "repoUrl":  "https://github.com/Golem-and-Kiln/kf4ps2",
-    "isFork":  false,
-    "isPlayable":  false,
-    "upstreamUrl":  "https://github.com/Voicedrew11/holyland",
-    "lastSyncedUtc":  "2026-12-17T02:22:03Z"
+  "gameKey": "kings-field-iv",
+  "rawTitle": "King's Field IV",
+  "displayTitle": "King's Field: The Ancient City",
+  "platform": "ps2",
+  "repoName": "kf4ps2",
+  "repoUrl": "https://github.com/Golem-and-Kiln/kf4ps2",
+  "isFork": true,
+  "isPlayable": false,
+  "upstreamUrl": "https://github.com/Voicedrew11/holyland",
+  "lastSyncedUtc": "2026-12-17T02:22:03Z"
 }

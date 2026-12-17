@@ -1,17 +1,19 @@
 <div align="center">
   <h1>King's Field IV (PS2)</h1>
-  <h3>Kiln Decomp &amp; Golem PC Port</h3>
-  <p>Vibe coded &amp; customized by <a href="https://github.com/sheeshfr"><b>SheeshFr</b></a></p>
+  <h3>Golem PC Port</h3>
+  <p>Modded &amp; customized by <a href="https://github.com/sheeshfr"><b>SheeshFr</b></a></p>
   <p><a href="https://github.com/Golem-and-Kiln/golem"><img src="https://raw.githubusercontent.com/Golem-and-Kiln/golem/main/src/Assets/golem-logo.png" alt="Golem Logo" width="80" /></a></p>
   <p><a href="https://github.com/Golem-and-Kiln/golem"><b>Play it via Golem NOW!</b></a></p>
 </div>
 
 ---
 
+> **Fork & Upstream Note:** Unlike other repositories in this organization, this repository does **not** include a **Kiln Decomp**. Instead, **`Golem PC Port/`** is a modded fork built on top of **[Voicedrew11/holyland](https://github.com/Voicedrew11/holyland)** (native PC port) and **[Voicedrew11/kfiv-decomp](https://github.com/Voicedrew11/kfiv-decomp)** (matching PS2 decompilation). For the vanilla decompilation or the upstream PC port itself, please visit those upstream repositories directly.
+
 ## Upstream Attribution
 
 - **Holyland PC Port:** Built upon the work of **[Voicedrew11](https://github.com/Voicedrew11/holyland)** and the Holyland contributors.
-- **Matching PS2 Decompilation:** Built on **[kfiv-decomp](https://github.com/Voicedrew11/kfiv-decomp)**.
+- **Matching PS2 Decompilation:** Built on **[Voicedrew11/kfiv-decomp](https://github.com/Voicedrew11/kfiv-decomp)**.
 - **Graphics Subsystem:** Built on **[Arntzen-Software/parallel-gs](https://github.com/Arntzen-Software/parallel-gs)**.
 
 ## Custom SheeshFr Systems Included (`Golem PC Port/`)
@@ -24,14 +26,14 @@
 - **Weapon Sets Extensions &amp; Mouse Lead:** `game/weapon_sets.c` enhancements, `port/platform/mouse_lead.c`, `tests/mouse_lead_test.c`.
 - **Custom Model / Menu Assets:** `data/models/satin_veil.blend` and `data/menu/{equip,select,select2}/i9008.mod`.
 
-## Building Locally (Windows &mdash; Clang + Ninja)
+## Building Locally (Windows — Clang + Ninja)
 
-`ash
+```bash
 git submodule update --init --recursive
 cd "Golem PC Port"
 cmake --preset windows-clang
 cmake --build --preset windows-clang
-`
+```
 
 ## Legal & Clean-Room Notice
 
