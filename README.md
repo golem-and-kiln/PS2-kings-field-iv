@@ -1,6 +1,8 @@
 <div align="center">
-  <h1>King's Field IV (PS2) &mdash; Kiln Decomp &amp; Modded PC Port</h1>
+  <h1>King's Field IV (PS2)</h1>
+  <h3>Kiln Decomp &amp; Golem PC Port</h3>
   <p>Vibe coded &amp; customized by <a href="https://github.com/sheeshfr"><b>SheeshFr</b></a></p>
+  <p><a href="https://github.com/Golem-and-Kiln/golem"><b>Play it via Golem NOW!</b></a></p>
 </div>
 
 ---
@@ -9,8 +11,8 @@
 
 | Folder | Purpose |
 |---|---|
-| **[`Kiln Decomp/`](Kiln%20Decomp/)** | Documents the upstream matching PS2 decompilation base (**[Voicedrew11/kfiv-decomp](https://github.com/Voicedrew11/kfiv-decomp)**, checked out at `Modded PC Port/decomp/`). |
-| **[`Modded PC Port/`](Modded%20PC%20Port/)** | Native PC port source tree (`game/`, `port/`, `patches/`, `data/`, `tests/`, `CMakeLists.txt`) and custom SheeshFr overhaul systems. |
+| **[`Kiln Decomp/`](Kiln%20Decomp/)** | Documents the upstream matching PS2 decompilation base (**[Voicedrew11/kfiv-decomp](https://github.com/Voicedrew11/kfiv-decomp)**, checked out at `Golem PC Port/decomp/`). |
+| **[`Golem PC Port/`](Golem%20PC%20Port/)** | Native PC port source tree (`game/`, `port/`, `patches/`, `data/`, `tests/`, `CMakeLists.txt`) and custom SheeshFr overhaul systems. |
 
 ## Upstream Attribution
 
@@ -18,7 +20,7 @@
 - **Matching PS2 Decompilation:** Built on **[kfiv-decomp](https://github.com/Voicedrew11/kfiv-decomp)**.
 - **Graphics Subsystem:** Built on **[Arntzen-Software/parallel-gs](https://github.com/Arntzen-Software/parallel-gs)**.
 
-## Custom SheeshFr Systems Included (`Modded PC Port/`)
+## Custom SheeshFr Systems Included (`Golem PC Port/`)
 
 - **Combat, Enemy &amp; Balance Overhaul:** `game/mod_combat_overhaul.c`, `port/include/port/mod_combat_overhaul.h`, and expanded `patches/game/*.patch` hooks.
 - **Diegetic Bestiary:** `game/bestiary.c`, `port/platform/bestiary.c`, `port/overlay/bestiary_view.cpp`, `tests/bestiary_test.c`.
@@ -32,7 +34,7 @@
 
 `ash
 git submodule update --init --recursive
-cd "Modded PC Port"
+cd "Golem PC Port"
 cmake --preset windows-clang
 cmake --build --preset windows-clang
 `
