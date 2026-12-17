@@ -7,13 +7,6 @@
 
 ---
 
-**`kf4ps2`** houses the native PC port and custom **SheeshFr** gameplay, HUD, bestiary, equipment, and input overhauls for **King's Field IV / King's Field: The Ancient City** (PS2).
-
-| Folder | Purpose |
-|---|---|
-| **[`Kiln Decomp/`](Kiln%20Decomp/)** | Documents the upstream matching PS2 decompilation base (**[Voicedrew11/kfiv-decomp](https://github.com/Voicedrew11/kfiv-decomp)**, checked out at `Golem PC Port/decomp/`). |
-| **[`Golem PC Port/`](Golem%20PC%20Port/)** | Native PC port source tree (`game/`, `port/`, `patches/`, `data/`, `tests/`, `CMakeLists.txt`) and custom SheeshFr overhaul systems. |
-
 ## Upstream Attribution
 
 - **Holyland PC Port:** Built upon the work of **[Voicedrew11](https://github.com/Voicedrew11/holyland)** and the Holyland contributors.
