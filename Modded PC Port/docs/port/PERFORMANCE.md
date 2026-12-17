@@ -923,7 +923,7 @@ On main 391e27cf (#126, #128-#132 merged). The timeline above named three levers
 2. **`start_from` cheaper: tried, dropped.** The pump kept the frame before's surface copies and walk until it had
    nothing queued, so that letting go of their images (Granite's device lock, which kf4-pc holds while moving a frame
    context on) was off the first picture's path. Worse in every cell (sean 000: 442 pictures a second against 500,
-   698 shown late against 58): the patch is kept out of the branch (C:\code\kf4-tools\latency\dropped). Not profiled
+   698 shown late against 58): the patch is kept out of the branch (<path/to/dropped>). Not profiled
    further.
 3. **kf4-pc's frame context without the wait** (`Renderer::frame_context_owed`, `cmake/granite_try_frame_context.cmake`):
    kf4-pc moves the frame context on after a pumped picture only when no command buffer is open

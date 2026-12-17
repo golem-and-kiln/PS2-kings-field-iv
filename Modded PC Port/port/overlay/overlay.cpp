@@ -107,8 +107,8 @@ bool shot_mode;
 void load_font() {
     ImGuiIO &io = ImGui::GetIO();
     static const char *const candidates[] = {
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/arial.ttf",
+        "<path/to/segoeui.ttf>",
+        "<path/to/arial.ttf>",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/dejavu/DejaVuSans.ttf",
@@ -128,8 +128,8 @@ ImFont *enemy_name_font = nullptr;
 void load_enemy_name_font() {
     ImGuiIO &io = ImGui::GetIO();
     static const char *const candidates[] = {
-        "C:/Windows/Fonts/times.ttf",
-        "C:/Windows/Fonts/georgia.ttf",
+        "<path/to/times.ttf>",
+        "<path/to/georgia.ttf>",
         "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
         "/usr/share/fonts/TTF/DejaVuSerif.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",

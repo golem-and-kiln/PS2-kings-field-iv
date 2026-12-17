@@ -267,8 +267,8 @@ const char *port_default_disc_path(void) {
 #ifdef _WIN32
     if (((exe[0] >= 'A' && exe[0] <= 'Z') || (exe[0] >= 'a' && exe[0] <= 'z')) && exe[1] == ':') {
         static const char *const drive_roots[] = {
-            "%c:\\AI Coding\\Decompilation\\PlayStation 2\\games\\ISO\\King's Field 4.iso",
-            "%c:\\AI Coding\\Decomp Engine\\PlayStation 2\\games\\ISO\\King's Field 4.iso",
+            "%<path/to/AI> Coding\\Decompilation\\PlayStation 2\\games\\ISO\\King's Field 4.iso",
+            "%<path/to/AI> Coding\\Decomp Engine\\PlayStation 2\\games\\ISO\\King's Field 4.iso",
         };
         for (i = 0; i < sizeof(drive_roots) / sizeof(drive_roots[0]); i++) {
             snprintf(candidate, sizeof(candidate), drive_roots[i], exe[0]);
@@ -280,8 +280,8 @@ const char *port_default_disc_path(void) {
     }
     {
         static const char *const r_roots[] = {
-            "R:\\AI Coding\\Decompilation\\PlayStation 2\\games\\ISO\\King's Field 4.iso",
-            "R:\\AI Coding\\Decomp Engine\\PlayStation 2\\games\\ISO\\King's Field 4.iso",
+            "<path/to/AI> Coding\\Decompilation\\PlayStation 2\\games\\ISO\\King's Field 4.iso",
+            "<path/to/AI> Coding\\Decomp Engine\\PlayStation 2\\games\\ISO\\King's Field 4.iso",
         };
         for (i = 0; i < sizeof(r_roots) / sizeof(r_roots[0]); i++) {
             if (path_exists(r_roots[i])) {

@@ -5,7 +5,7 @@ For each capture: the packets made again against the recorded ones, VU1's runs, 
 cycles, and with --vu1 hle or check the HLE's runs or the runs compared (port/platform/vu1_hle.c).
 Exits with 1 if any packet differs or any run compared differs.
 
-    python3 tools/vif_replay_all.py --vu1 check C:/code/kf4-builds/maptour-09925c1 more/*.kf4gs
+    python3 tools/vif_replay_all.py --vu1 check <path/to/maptour-09925c1> more/*.kf4gs
 """
 import argparse
 import pathlib

@@ -174,16 +174,16 @@ static void test_quicksave_and_new_game(void) {
     /* Quick save slot A with 3 Poison Slime kills */
     Bestiary_ResetCounts();
     mock_counts[3] = 3u;
-    port_bestiary_quick_saved("C:/tmp/slotA.kf4quick");
+    port_bestiary_quick_saved("<path/to/slotA.kf4quick>");
 
     /* Kill more without saving, then quick load slot A */
     mock_counts[3] = 17u;
     mock_counts[2] = 7u;
-    port_bestiary_quick_loading("C:/tmp/slotA.kf4quick");
+    port_bestiary_quick_loading("<path/to/slotA.kf4quick>");
     CHECK(mock_counts[3] == 3u && mock_counts[2] == 0);
 
     /* Loading absent quick save B resets to 0 */
-    port_bestiary_quick_loading("C:/tmp/slotB.kf4quick");
+    port_bestiary_quick_loading("<path/to/slotB.kf4quick>");
     CHECK(mock_counts[3] == 0 && mock_counts[2] == 0);
 
     /* New Game from title clears any counts; Continue preserves loaded card */

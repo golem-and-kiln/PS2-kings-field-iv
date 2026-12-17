@@ -41,7 +41,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-ISO_DEFAULT = r"E:/roms/ps2/King's Field - The Ancient City (USA).iso"
+ISO_DEFAULT = r"<path/to/King>'s Field - The Ancient City (USA).iso"
 
 # the owner's settings (settings.json of 2026-10-24): 240, 3x, native widescreen, MSAA 2, aniso 2, cut-out AA ssaa
 OWNER = ["--frame-rate", "240", "--native-scale", "3", "--native-msaa", "2", "--native-aniso", "2",

@@ -131,7 +131,7 @@ Checked at the owner's settings (scale 3, MSAA 2, aniso 2, SSAA cut-outs, native
 
 ## GPU time a picture (2026-11-12; issue #109)
 
-Re-profiled on the clean baseline of 2026-11-12 (`ae9a9097`, Windows, RTX 5080; C:\code\kf4-tools\perf-baseline-1112.md)
+Re-profiled on the clean baseline of 2026-11-12 (`ae9a9097`, Windows, RTX 5080; <path/to/perf-baseline-1112.md>)
 before changing anything: at 009 the issue's 3.2 ms (an RX 9070 XT, October, `fast`) is 1.3-1.7 ms, and the biggest
 kinds were native 280 (0.33-0.35 ms), native 000 (0.38-0.51), the 2D (0.24-0.39) and native 700 (0.12-0.24). A trace of
 one picture's passes (a scratch build) showed about ten render passes a picture at 009 (the reflection's target, the

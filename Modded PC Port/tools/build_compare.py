@@ -174,7 +174,7 @@ def main():
             problems.append("no state dump (F10) written")
         elif dumps[0] != dumps[1]:
             i, x, y = first_difference(dumps[0].splitlines(), dumps[1].splitlines())
-            problems.append("state dump differs at line %d:\n    %s\n    %s" % (i, x, y))
+            problems.append("state dump differs at line %<path/to/n>    %s\n    %s" % (i, x, y))
         print("%-6s %s: %d pictures, %d state lines, state dump %s" % (
             spot, "SAME" if not problems else "DIFFERENT", len(pics[0]), len(lines[0]),
             "compared" if dumps[0] is not None else "missing"))

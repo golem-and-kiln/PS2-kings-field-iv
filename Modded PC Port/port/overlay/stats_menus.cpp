@@ -468,7 +468,7 @@ void stats_menus_fonts() {
     ImGuiIO &io = ImGui::GetIO();
     // a serif like the game's menu text; the overlay's own font stays the default (the first)
     static const char *const candidates[] = {
-        "C:/Windows/Fonts/timesbd.ttf",
+        "<path/to/timesbd.ttf>",
         "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/liberation-serif/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/TTF/LiberationSerif-Regular.ttf",
