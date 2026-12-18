@@ -7,7 +7,7 @@
 
 ---
 
-> **Fork & Upstream Note:** Unlike other repositories in this organization, this repository does **not** include a **Kiln Decomp**. Instead, **`Golem PC Port/`** is a modded fork built on top of **[Voicedrew11/holyland](https://github.com/Voicedrew11/holyland)** (native PC port) and **[Voicedrew11/kfiv-decomp](https://github.com/Voicedrew11/kfiv-decomp)** (matching PS2 decompilation). For the vanilla decompilation or the upstream PC port itself, please visit those upstream repositories directly.
+> **Fork & Upstream Note:** Unlike other repositories in this organization, this repository does **not** include a **Kiln Decomp**. Instead, **`golem_pc_port/`** is a modded fork built on top of **[Voicedrew11/holyland](https://github.com/Voicedrew11/holyland)** (native PC port) and **[Voicedrew11/kfiv-decomp](https://github.com/Voicedrew11/kfiv-decomp)** (matching PS2 decompilation). For the vanilla decompilation or the upstream PC port itself, please visit those upstream repositories directly.
 
 ## Upstream Attribution
 
@@ -15,7 +15,7 @@
 - **Matching PS2 Decompilation:** Built on **[Voicedrew11/kfiv-decomp](https://github.com/Voicedrew11/kfiv-decomp)**.
 - **Graphics Subsystem:** Built on **[Arntzen-Software/parallel-gs](https://github.com/Arntzen-Software/parallel-gs)**.
 
-## Custom SheeshFr Systems Included (`Golem PC Port/`)
+## Custom SheeshFr Systems Included (`golem_pc_port/`)
 
 - **Combat, Enemy &amp; Balance Overhaul:** `game/mod_combat_overhaul.c`, `port/include/port/mod_combat_overhaul.h`, and expanded `patches/game/*.patch` hooks.
 - **Diegetic Bestiary:** `game/bestiary.c`, `port/platform/bestiary.c`, `port/overlay/bestiary_view.cpp`, `tests/bestiary_test.c`.
@@ -29,7 +29,7 @@
 
 ```bash
 git submodule update --init --recursive
-cd "Golem PC Port"
+cd golem_pc_port
 cmake --preset windows-clang
 cmake --build --preset windows-clang
 ```
